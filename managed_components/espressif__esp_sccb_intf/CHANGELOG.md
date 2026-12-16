@@ -1,3 +1,16 @@
+## 1.1.0
+
+- Added `esp_sccb_transmit_receive_reg_a8()` for burst reads with an 8-bit register address and variable-length data.
+
+## 1.0.1
+
+- Fixed the documented SCCB IO handle parameter name in `esp_sccb_intf.h`.
+- Clarified that two-phase SCCB register reads require caller-side locking when multiple threads share a device.
+
+## 1.0.0
+
+- Added support for the SCCB interface via the I3C interface.
+
 ## 0.0.9
 
 - Added information about the document system to README.md.

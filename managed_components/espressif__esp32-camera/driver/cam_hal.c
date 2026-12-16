@@ -38,6 +38,8 @@
 #include "esp32s2/rom/ets_sys.h"
 #elif CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/ets_sys.h"
+#elif CONFIG_IDF_TARGET_ESP32S31
+#include "esp32s31/rom/ets_sys.h"
 #endif
 #endif // ESP_IDF_VERSION_MAJOR
 
@@ -393,6 +395,34 @@ static void cam_task(void *arg)
                                 frame_buffer_event->len = cnt * cam_obj->dma_half_buffer_size;
                             } else {
                                 frame_buffer_event->len = cam_obj->recv_size;
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
+                                /* In this mode the DMA writes the frame straight into the frame
+                                 * buffer and the driver never sees the individual transfers:
+                                 * in_suc_eof is not enabled for this combination (see
+                                 * ll_cam_start()), so cnt stays 0 and the transfer count the
+                                 * non-PSRAM path uses to validate a frame does not exist here.
+                                 *
+                                 * What the DMA did write is still visible in the descriptors it
+                                 * was given: the hardware marks a descriptor only once it has
+                                 * been filled completely, so a transfer that stopped early
+                                 * leaves the trailing descriptors empty. Reporting recv_size
+                                 * unconditionally handed such truncated frames to the
+                                 * application as if they were complete, which is silent
+                                 * corruption for the consumer. Check the chain and drop the
+                                 * frame instead: a dropped frame is a visible failure, a
+                                 * truncated one is not. */
+                                size_t written = 0, capacity = 0;
+                                for (uint32_t i = 0; i < cam_obj->dma_node_cnt; i++) {
+                                    written += ll_cam_dma_desc_get_length(&cam_obj->frames[frame_pos].dma[i]);
+                                    capacity += ll_cam_dma_desc_get_size(&cam_obj->frames[frame_pos].dma[i]);
+                                }
+                                if (written < capacity) {
+                                    static uint16_t warn_psram_short_cnt = 0;
+                                    cam_obj->frames[frame_pos].en = 1;
+                                    CAM_WARN_THROTTLE(warn_psram_short_cnt,
+                                                      "FB-SIZE: incomplete frame (PSRAM), dropped");
+                                }
+#endif
                             }
                         } else if (!cam_obj->jpeg_mode) {
                             if (frame_buffer_event->len != cam_obj->fb_size) {
@@ -434,21 +464,15 @@ static void cam_task(void *arg)
     }
 }
 
-static lldesc_t * allocate_dma_descriptors(uint32_t count, uint16_t size, uint8_t * buffer)
+static cam_dma_desc_t * allocate_dma_descriptors(uint32_t count, uint16_t size, uint8_t * buffer)
 {
-    lldesc_t *dma = (lldesc_t *)heap_caps_malloc(count * sizeof(lldesc_t), MALLOC_CAP_DMA);
+    cam_dma_desc_t *dma = (cam_dma_desc_t *)heap_caps_aligned_alloc(alignof(cam_dma_desc_t), count * sizeof(cam_dma_desc_t), MALLOC_CAP_DMA);
     if (dma == NULL) {
         return dma;
     }
 
     for (int x = 0; x < count; x++) {
-        dma[x].size = size;
-        dma[x].length = 0;
-        dma[x].sosf = 0;
-        dma[x].eof = 0;
-        dma[x].owner = 1;
-        dma[x].buf = (buffer + size * x);
-        dma[x].empty = (uint32_t)&dma[(x + 1) % count];
+        ll_cam_dma_desc_init(&dma[x], size, buffer + size * x, &dma[(x + 1) % count]);
     }
     return dma;
 }
@@ -573,7 +597,7 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     CAM_CHECK_GOTO(ret == ESP_OK, "ll_cam_set_sample_mode failed", err);
     
     cam_obj->jpeg_mode = config->pixel_format == PIXFORMAT_JPEG;
-#if CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
     cam_obj->psram_mode = g_psram_dma_mode;
 #else
     cam_obj->psram_mode = false;
@@ -584,11 +608,15 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     cam_obj->height = resolution[frame_size].height;
 
     if(cam_obj->jpeg_mode){
+        if (config->jpeg_buffer_size > 0) {
+            cam_obj->recv_size = config->jpeg_buffer_size;
+        } else {
 #ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
-        cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
+            cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
 #else
-        cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;
+            cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;
 #endif
+        }
         cam_obj->fb_size = cam_obj->recv_size;
     } else {
         cam_obj->recv_size = cam_obj->width * cam_obj->height * cam_obj->in_bytes_per_pixel;
@@ -687,7 +715,7 @@ camera_fb_t *cam_take(TickType_t timeout)
 {
     camera_fb_t *dma_buffer = NULL;
     const TickType_t start = xTaskGetTickCount();
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
     uint16_t dma_reset_counter = 0;
     static const uint8_t MAX_GDMA_RESETS = 3;
 #else
@@ -713,7 +741,7 @@ camera_fb_t *cam_take(TickType_t timeout)
         if (!dma_buffer) {
             /* Work-around for ESP32-S3 GDMA freeze when Wi-Fi STA starts.
              * See esp32-camera commit 984999f (issue #620). */
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
             if (dma_reset_counter < MAX_GDMA_RESETS) {
                 ll_cam_dma_reset(cam_obj);
                 dma_reset_counter++;
@@ -750,6 +778,17 @@ camera_fb_t *cam_take(TickType_t timeout)
                 int off = cam_verify_jpeg_eoi(probe_start, probe_len, true);
                 if (off >= 0) {
                     offset_e = dma_buffer->len - probe_len + off;
+                }
+                if (offset_e < 0) {
+                    /* Fallback for sensors that pad the frame past the EOI.  The OV3660 appends
+                     * ~2.2-2.9 kB of zeros after the end marker, so it lands outside the narrow
+                     * tail probe above and every frame would be discarded as NO-EOI.  Re-scan the
+                     * whole frame with the same backward search the non-PSRAM path uses; the last
+                     * marker before the zero padding is the real EOI.  Safe against the stale-frame
+                     * case the probe window guards: len = cnt * dma_half_buffer_size, so all of
+                     * [0, len) was written by THIS frame's DMA - stale bytes only live beyond len. */
+                    cam_drop_psram_cache(dma_buffer->buf, dma_buffer->len);
+                    offset_e = cam_verify_jpeg_eoi(dma_buffer->buf, dma_buffer->len, false);
                 }
             } else {
                 offset_e = cam_verify_jpeg_eoi(dma_buffer->buf, dma_buffer->len, false);

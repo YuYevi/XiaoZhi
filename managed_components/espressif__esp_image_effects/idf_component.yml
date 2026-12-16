@@ -5,7 +5,7 @@ description: Espressif image effects
 issues: https://github.com/espressif/esp-adf/issues
 repository: git://github.com/espressif/esp-adf-libs.git
 repository_info:
-  commit_sha: e866d4542005815d29d183d33e17b07c447840a1
+  commit_sha: d98cd582f0b7dc2b8fb187f898ad98c8dcb5f958
   path: esp_image_effects
 tags:
 - multimedia
@@ -14,4 +14,4 @@ tags:
 - crop
 - color_conversion
 url: https://github.com/espressif/esp-adf-libs/tree/master/esp_image_effects
-version: 1.2.0
+version: 1.2.2

@@ -1,17 +1,19 @@
 dependencies:
-  78/uart-uhci: ^0.3.0
-  espressif/iot_eth: ^0.1.0
-  idf: '>=5.5.2'
+  78/uart-uhci: ^0.4.1
+  espressif/iot_eth: ^1.1.0
+  idf: '>=6.0.1'
 description: UART Ethernet Modem component for ESP32
 files:
   exclude:
   - .git
   - dist
   - build
+  include:
+  - idf_component.yml
 license: Apache-2.0
 repository: git://github.com/78/uart-eth-modem.git
 repository_info:
-  commit_sha: cfe2a3727df10b26d6c65ea814e2337802ba6818
+  commit_sha: f34953c9090ce934351143e00d49261a602c3c52
   path: .
 url: https://github.com/78/uart-eth-modem
-version: 0.6.0
+version: 0.7.2

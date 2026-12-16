@@ -67,12 +67,16 @@ private:
     bool is_connecting_ = false;
     esp_netif_t* ap_netif_ = nullptr;
     std::vector<wifi_ap_record_t> ap_records_;
+    uint8_t last_connected_channel_ = 0;
 
     // 高级配置项
     std::string ota_url_;
     int8_t max_tx_power_;
     bool remember_bssid_;
     bool sleep_mode_;
+    // -1 means no override: the application keeps its board-specific default.
+    int sleep_dim_minutes_ = -1;
+    int sleep_off_minutes_ = -1;
     bool show_ota_config_ = false;
     bool show_sleep_config_ = false;
 

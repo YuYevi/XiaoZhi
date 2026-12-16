@@ -1,13 +1,12 @@
 #include "at_uart.h"
-#include <esp_log.h>
 #include <esp_err.h>
+#include <esp_log.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include <algorithm>
-#include <cstring>
-#include <cstdlib>
 #include <cstdint>
-#include <sstream>
+#include <cstdlib>
+#include <cstring>
 
 #define TAG "AtUart"
 
@@ -32,6 +31,8 @@ AtUart::AtUart(gpio_num_t tx_pin, gpio_num_t rx_pin, gpio_num_t dtr_pin, gpio_nu
 }
 
 AtUart::~AtUart() {
+    // Stop the producer before deleting its consumers or draining their leases.
+    uart_uhci_.StopReceive();
     if (receive_task_handle_) {
         vTaskDelete(receive_task_handle_);
     }
@@ -51,6 +52,7 @@ AtUart::~AtUart() {
         }
         vQueueDelete(rx_data_queue_);
     }
+    uart_uhci_.ReclaimDeferredBuffers();
     if (initialized_) {
         // Remove RI pin ISR handler if configured
         if (ri_pin_ != GPIO_NUM_NC) {
@@ -189,14 +191,17 @@ bool IRAM_ATTR AtUart::DmaRxCallback(const UartUhci::RxEventData& data, void* us
         item.size = data.recv_size;
         
         if (xQueueSendFromISR(self->rx_data_queue_, &item, &xHigherPriorityTaskWoken) != pdTRUE) {
-            // Queue full, return buffer immediately
-            ESP_DRAM_LOGW("AtUart", "RX queue full, dropping %u bytes", data.recv_size);
-            self->uart_uhci_.ReturnBuffer(data.buffer);
+            // DMA recovery must run in task context, even when the queue is full.
+            self->uart_uhci_.DeferReturnBuffer(data.buffer);
         }
     } else if (data.buffer) {
-        // Empty buffer, return immediately
-        ESP_DRAM_LOGW("AtUart", "Empty buffer received, size=%u", data.recv_size);
-        self->uart_uhci_.ReturnBuffer(data.buffer);
+        self->uart_uhci_.DeferReturnBuffer(data.buffer);
+    }
+
+    // Wake for both queued data and deferred returns without another queue item.
+    // Data received before task creation is drained on the task's first iteration.
+    if (data.buffer && self->receive_task_handle_) {
+        vTaskNotifyGiveFromISR(self->receive_task_handle_, &xHigherPriorityTaskWoken);
     }
     
     return xHigherPriorityTaskWoken == pdTRUE;
@@ -218,20 +223,26 @@ void AtUart::ReceiveTask() {
     // It runs at high priority to ensure timely buffer return to UHCI pool
     RxDataItem item;
     while (true) {
-        // Block waiting for data from DMA queue
-        if (xQueueReceive(rx_data_queue_, &item, portMAX_DELAY) == pdTRUE) {
+        // Drain before waiting so data received during Initialize is not stranded.
+        while (xQueueReceive(rx_data_queue_, &item, 0) == pdTRUE) {
             if (item.buffer && item.size > 0) {
                 // Append to rx_buffer_ with lock protection
                 {
                     std::lock_guard<std::mutex> lock(rx_buffer_mutex_);
                     rx_buffer_.append(reinterpret_cast<char*>(item.buffer->data), item.size);
                 }
-                // Return buffer to UHCI pool immediately
+            }
+            if (item.buffer) {
                 uart_uhci_.ReturnBuffer(item.buffer);
-                // Notify EventTask to parse response
+            }
+            if (item.buffer && item.size > 0) {
+                // Return the DMA lease before waking the parser.
                 xEventGroupSetBits(event_group_handle_, AT_EVENT_PARSE_NEEDED);
             }
         }
+        uart_uhci_.ReclaimDeferredBuffers();
+        // A notification arriving between reclamation and this wait stays pending.
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
 }
 
@@ -361,11 +372,12 @@ bool AtUart::ParseResponse() {
     if (!command.empty()) {
         // Parse "string", int, int, ... into AtArgumentValue
         std::vector<AtArgumentValue> arguments;
-        std::istringstream iss(values);
-        std::string item;
-        while (std::getline(iss, item, ',')) {
+        size_t start = 0;
+        while (start < values.size()) {
+            const auto end = values.find(',', start);
+            std::string item = values.substr(start, end == std::string::npos ? end : end - start);
             AtArgumentValue argument;
-            if (item.front() == '"') {
+            if (!item.empty() && item.front() == '"') {
                 argument.type = AtArgumentValue::Type::String;
                 argument.string_value = item.substr(1, item.size() - 2);
             } else if (item.find(".") != std::string::npos) {
@@ -380,6 +392,10 @@ bool AtUart::ParseResponse() {
                 argument.string_value = std::move(item);
             }
             arguments.push_back(argument);
+            if (end == std::string::npos) {
+                break;
+            }
+            start = end + 1;
         }
 
         HandleUrc(command, arguments);
@@ -391,7 +407,7 @@ bool AtUart::ParseResponse() {
 
 void AtUart::HandleUrc(const std::string& command, const std::vector<AtArgumentValue>& arguments) {
     if (command == "CME ERROR") {
-        cme_error_code_ = arguments[0].int_value;
+        last_error_ = {AtErrc::CmeError, arguments[0].int_value};
         xEventGroupSetBits(event_group_handle_, AT_EVENT_COMMAND_ERROR);
         return;
     }
@@ -433,40 +449,68 @@ bool AtUart::DetectBaudRate(int timeout_ms) {
     return false;
 }
 
-bool AtUart::SetBaudRate(int new_baud_rate, int timeout_ms) {
+AtResult AtUart::SetBaudRate(int new_baud_rate, int timeout_ms) {
     if (!DetectBaudRate(timeout_ms)) {
         ESP_LOGE(TAG, "Failed to detect baud rate");
-        return false;
+        return Fail({AtErrc::Timeout});
     }
     if (new_baud_rate == baud_rate_) {
-        return true;
+        return {};
     }
-    // Set new baud rate
-    if (!SendCommand(std::string("AT+IPR=") + std::to_string(new_baud_rate))) {
+    if (auto result = SendCommand(std::string("AT+IPR=") + std::to_string(new_baud_rate)); !result) {
         ESP_LOGI(TAG, "Failed to set baud rate to %d", new_baud_rate);
-        return false;
+        return result;
     }
     uart_set_baudrate(uart_num_, new_baud_rate);
     baud_rate_ = new_baud_rate;
     ESP_LOGI(TAG, "Set baud rate to %d", new_baud_rate);
-    return true;
+    return {};
 }
 
-bool AtUart::SendData(const char* data, size_t length) {
+AtResult AtUart::SendData(const char* data, size_t length) {
     if (!initialized_) {
         ESP_LOGE(TAG, "UART未初始化");
-        return false;
+        return Fail({AtErrc::NotInitialized});
     }
-    
-    esp_err_t ret = uart_uhci_.Transmit(reinterpret_cast<const uint8_t*>(data), length);
+
+    if (length == 0) {
+        return {};
+    }
+
+    // UART is configured as 8N1: ten wire bits per byte. Use the actual rate
+    // because baud detection changes hardware before updating baud_rate_.
+    uint32_t baud_rate = 0;
+    esp_err_t ret = uart_get_baudrate(uart_num_, &baud_rate);
+    if (ret != ESP_OK || baud_rate == 0) {
+        return Fail({AtErrc::TransmitFailed, 0, ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE});
+    }
+    const uint64_t wire_ms = (static_cast<uint64_t>(length) * 10000 + baud_rate - 1) / baud_rate;
+    const uint32_t timeout_ms = static_cast<uint32_t>(std::min<uint64_t>(wire_ms + 1000, UINT32_MAX));
+    ret = uart_uhci_.Transmit(reinterpret_cast<const uint8_t*>(data), length, timeout_ms);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "UHCI transmit failed: %s", esp_err_to_name(ret));
-        return false;
+        return Fail({AtErrc::TransmitFailed, 0, ret});
     }
-    return true;
+    return {};
 }
 
-bool AtUart::SendCommandWithData(const std::string& command, size_t timeout_ms, bool add_crlf, const char* data, size_t data_length) {
+AtResult AtUart::WaitCommandComplete(size_t timeout_ms) {
+    auto bits = xEventGroupWaitBits(event_group_handle_, AT_EVENT_COMMAND_DONE | AT_EVENT_COMMAND_ERROR,
+                                    pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    wait_for_response_ = false;
+    if (bits & AT_EVENT_COMMAND_DONE) {
+        return {};
+    }
+    if (bits & AT_EVENT_COMMAND_ERROR) {
+        if (last_error_.code != AtErrc::CmeError) {
+            last_error_ = {AtErrc::CommandError};
+        }
+        return std::unexpected(last_error_);
+    }
+    return Fail({AtErrc::Timeout});
+}
+
+AtResult AtUart::SendCommandWithData(const std::string& command, size_t timeout_ms, bool add_crlf, const char* data, size_t data_length) {
     std::lock_guard<std::mutex> lock(command_mutex_);
     if (debug_) {
         ESP_LOGI(TAG, ">> %.64s (%u bytes)", command.data(), command.length());
@@ -474,26 +518,24 @@ bool AtUart::SendCommandWithData(const std::string& command, size_t timeout_ms, 
 
     xEventGroupClearBits(event_group_handle_, AT_EVENT_COMMAND_DONE | AT_EVENT_COMMAND_ERROR);
     wait_for_response_ = true;
-    cme_error_code_ = 0;
+    last_error_ = {};
     {
         std::lock_guard<std::mutex> response_lock(mutex_);
         response_.clear();
     }
 
     if (add_crlf) {
-        if (!SendData((command + "\r\n").data(), command.length() + 2)) {
-            return false;
+        if (auto result = SendData((command + "\r\n").data(), command.length() + 2); !result) {
+            return result;
         }
     } else {
-        if (!SendData(command.data(), command.length())) {
-            return false;
+        if (auto result = SendData(command.data(), command.length()); !result) {
+            return result;
         }
     }
     if (timeout_ms > 0) {
-        auto bits = xEventGroupWaitBits(event_group_handle_, AT_EVENT_COMMAND_DONE | AT_EVENT_COMMAND_ERROR, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
-        wait_for_response_ = false;
-        if (!(bits & AT_EVENT_COMMAND_DONE)) {
-            return false;
+        if (auto result = WaitCommandComplete(timeout_ms); !result) {
+            return result;
         }
     } else {
         wait_for_response_ = false;
@@ -501,19 +543,17 @@ bool AtUart::SendCommandWithData(const std::string& command, size_t timeout_ms, 
 
     if (data && data_length > 0) {
         wait_for_response_ = true;
-        if (!SendData(data, data_length)) {
-            return false;
+        if (auto result = SendData(data, data_length); !result) {
+            return result;
         }
-        auto bits = xEventGroupWaitBits(event_group_handle_, AT_EVENT_COMMAND_DONE | AT_EVENT_COMMAND_ERROR, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
-        wait_for_response_ = false;
-        if (!(bits & AT_EVENT_COMMAND_DONE)) {
-            return false;
+        if (auto result = WaitCommandComplete(timeout_ms); !result) {
+            return result;
         }
     }
-    return true;
+    return {};
 }
 
-bool AtUart::SendCommand(const std::string& command, size_t timeout_ms, bool add_crlf) {
+AtResult AtUart::SendCommand(const std::string& command, size_t timeout_ms, bool add_crlf) {
     return SendCommandWithData(command, timeout_ms, add_crlf, nullptr, 0);
 }
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.2.2
+
+### Bug Fixes
+
+- Fixed vertical bilinear interpolation weights and YUYV/UYVY chroma sampling in the `scale` module.
+- Fixed out-of-bounds YUYV/UYVY down-sampling reads near row boundaries.
+- Fixed scale position index truncation for large image widths.
+- Fixed scale configuration updates in bypass mode to preserve the previous configuration if image size validation fails.
+- Fixed YUYV/UYVY resolution validation to require even widths while allowing odd heights.
+
+## v1.2.1
+
+### Bug Fixes
+
+- Fixed invalid resolution parameter checks in image effect APIs.
+- Fixed scaling issue in the `scale` module when input and output resolutions are identical.
+- Fixed rotation error for large-resolution images in the `rotate` module.
+
 ## v1.2.0
 
 ### Features

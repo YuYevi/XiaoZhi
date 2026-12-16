@@ -18,7 +18,7 @@ Ec801ESsl::Ec801ESsl(std::shared_ptr<AtUart> at_uart, int ssl_id) : at_uart_(at_
                     xEventGroupSetBits(event_group_handle_, EC801E_SSL_CONNECTED);
                 } else {
                     connected_ = false;
-                    last_error_ = arguments[1].int_value;  // Store error code from QSSLOPEN response
+                    last_error_ = NetworkError::FromEc801ESocket(arguments[1].int_value);
                     xEventGroupSetBits(event_group_handle_, EC801E_SSL_ERROR);
                 }
             }
@@ -60,8 +60,14 @@ Ec801ESsl::Ec801ESsl(std::shared_ptr<AtUart> at_uart, int ssl_id) : at_uart_(at_
                 xEventGroupSetBits(event_group_handle_, EC801E_SSL_INITIALIZED);
             }
         } else if (command == "FIFO_OVERFLOW") {
+            // Runs on the AT event task, which parses AT responses, so it must
+            // not send AT commands (Disconnect() would wait on itself until
+            // timeout). Received data was lost: mark the stream broken and leave
+            // AT+QSSLCLOSE to Disconnect()/Connect(), as instance_active_ stays set.
             xEventGroupSetBits(event_group_handle_, EC801E_SSL_ERROR);
-            Disconnect();
+            if (connected_.exchange(false) && disconnect_callback_) {
+                disconnect_callback_();
+            }
         }
     });
 }
@@ -69,44 +75,51 @@ Ec801ESsl::Ec801ESsl(std::shared_ptr<AtUart> at_uart, int ssl_id) : at_uart_(at_
 Ec801ESsl::~Ec801ESsl() {
     Disconnect();
     at_uart_->UnregisterUrcCallback(urc_callback_it_);
+    if (event_group_handle_) {
+        vEventGroupDelete(event_group_handle_);
+    }
 }
 
-bool Ec801ESsl::Connect(const std::string& host, int port) {
+NetworkResult<> Ec801ESsl::Connect(const std::string& host, int port) {
     // Clear bits
     xEventGroupClearBits(event_group_handle_, EC801E_SSL_CONNECTED | EC801E_SSL_DISCONNECTED | EC801E_SSL_ERROR);
 
     // Keep data in one line; Use HEX encoding in response
-    at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\",1;+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,1");
+    static_cast<void>(at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\",1;+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,1"));
 
     // Config SSL Context
-    at_uart_->SendCommand("AT+QSSLCFG=\"sslversion\",1,4;+QSSLCFG=\"ciphersuite\",1,0xFFFF;+QSSLCFG=\"seclevel\",1,0");
+    static_cast<void>(at_uart_->SendCommand("AT+QSSLCFG=\"sslversion\",1,4;+QSSLCFG=\"ciphersuite\",1,0xFFFF;+QSSLCFG=\"seclevel\",1,0"));
     // at_uart_->SendCommand("AT+QSSLCFG=\"cacert\",1,\"UFS:cacert.pem\"");
 
     // 检查这个 id 是否已经连接
     std::string command = "AT+QSSLSTATE=1," + std::to_string(ssl_id_);
-    at_uart_->SendCommand(command);
+    static_cast<void>(at_uart_->SendCommand(command));
 
     // 断开之前的连接（不触发回调事件）
     if (instance_active_) {
-        at_uart_->SendCommand("AT+QSSLCLOSE=" + std::to_string(ssl_id_));
+        static_cast<void>(at_uart_->SendCommand("AT+QSSLCLOSE=" + std::to_string(ssl_id_)));
         xEventGroupWaitBits(event_group_handle_, EC801E_SSL_DISCONNECTED, pdTRUE, pdFALSE, SSL_CONNECT_TIMEOUT_MS / portTICK_PERIOD_MS);
         instance_active_ = false;
     }
 
     // 打开 TCP 连接
     command = "AT+QSSLOPEN=1,1," + std::to_string(ssl_id_) + ",\"" + host + "\"," + std::to_string(port) + ",1";
-    if (!at_uart_->SendCommand(command)) {
-        ESP_LOGE(TAG, "Failed to open TCP connection");
-        return false;
+    if (auto result = at_uart_->SendCommand(command); !result) {
+        ESP_LOGE(TAG, "Failed to open TCP connection: %s", result.error().ToString().c_str());
+        return Fail(result.error().ToNetworkError());
     }
 
     // 等待连接完成
     auto bits = xEventGroupWaitBits(event_group_handle_, EC801E_SSL_CONNECTED | EC801E_SSL_ERROR, pdTRUE, pdFALSE, SSL_CONNECT_TIMEOUT_MS / portTICK_PERIOD_MS);
     if (bits & EC801E_SSL_ERROR) {
         ESP_LOGE(TAG, "Failed to connect to %s:%d", host.c_str(), port);
-        return false;
+        return Fail(last_error_);
     }
-    return true;
+    if (!(bits & EC801E_SSL_CONNECTED)) {
+        ESP_LOGE(TAG, "Timeout connecting to %s:%d", host.c_str(), port);
+        return Fail(NetworkError::Timeout());
+    }
+    return {};
 }
 
 
@@ -115,7 +128,7 @@ void Ec801ESsl::Disconnect() {
         return;
     }
     
-    at_uart_->SendCommand("AT+QSSLCLOSE=" + std::to_string(ssl_id_));
+    static_cast<void>(at_uart_->SendCommand("AT+QSSLCLOSE=" + std::to_string(ssl_id_)));
 
     if (connected_) {
         connected_ = false;
@@ -158,8 +171,4 @@ int Ec801ESsl::Send(const std::string& data) {
         total_sent += chunk_size;
     }
     return data.size();
-}
-
-int Ec801ESsl::GetLastError() {
-    return last_error_;
 }

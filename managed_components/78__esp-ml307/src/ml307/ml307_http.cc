@@ -1,8 +1,8 @@
 #include "ml307_http.h"
 #include <esp_log.h>
-#include <cstring>
-#include <sstream>
 #include <chrono>
+#include <cstring>
+#include <string_view>
 
 static const char *TAG = "Ml307Http";
 
@@ -10,9 +10,17 @@ Ml307Http::Ml307Http(std::shared_ptr<AtUart> at_uart) : at_uart_(at_uart) {
     event_group_handle_ = xEventGroupCreate();
 
     urc_callback_it_ = at_uart_->RegisterUrcCallback([this](const std::string& command, const std::vector<AtArgumentValue>& arguments) {
-        if (command == "MHTTPURC") {
+        if (command == "MHTTPURC" && arguments.size() >= 2) {
             if (arguments[1].int_value == http_id_) {
                 auto& type = arguments[0].string_value;
+                if ((type == "header" || type == "err") && arguments.size() < 3) {
+                    ESP_LOGE(TAG, "Malformed MHTTPURC %s", type.c_str());
+                    return;
+                }
+                if (type == "content" && arguments.size() < 5) {
+                    ESP_LOGE(TAG, "Malformed MHTTPURC content");
+                    return;
+                }
                 if (type == "header") {
                     eof_ = false;
                     body_offset_ = 0;
@@ -50,12 +58,13 @@ Ml307Http::Ml307Http(std::shared_ptr<AtUart> at_uart) : at_uart_(at_uart) {
                     body_offset_ += arguments[4].int_value;
                     if (arguments[3].int_value > body_offset_) {
                         ESP_LOGE(TAG, "body_offset_: %u, arguments[3].int_value: %d", body_offset_, arguments[3].int_value);
-                        Close();
+                        AbortLocked(NetworkError::ReceiveFailed());
                         return;
                     }
                     cv_.notify_one();  // 使用条件变量通知
                 } else if (type == "err") {
                     error_code_ = arguments[2].int_value;
+                    last_error_ = NetworkError::FromMl307Http(error_code_);
                     xEventGroupSetBits(event_group_handle_, ML307_HTTP_EVENT_ERROR);
                 } else if (type == "ind") {
                     xEventGroupSetBits(event_group_handle_, ML307_HTTP_EVENT_IND);
@@ -63,65 +72,80 @@ Ml307Http::Ml307Http(std::shared_ptr<AtUart> at_uart) : at_uart_(at_uart) {
                     ESP_LOGE(TAG, "Unknown HTTP event: %s", type.c_str());
                 }
             }
-        } else if (command == "MHTTPCREATE") {
+        } else if (command == "MHTTPCREATE" && arguments.size() >= 1) {
             http_id_ = arguments[0].int_value;
             instance_active_ = true;
             xEventGroupSetBits(event_group_handle_, ML307_HTTP_EVENT_INITIALIZED);
         } else if (command == "FIFO_OVERFLOW") {
-            xEventGroupSetBits(event_group_handle_, ML307_HTTP_EVENT_ERROR);
-            Close();
+            std::lock_guard<std::mutex> lock(mutex_);
+            AbortLocked(NetworkError::ReceiveFailed());
         }
     });
 }
 
-int Ml307Http::Read(char* buffer, size_t buffer_size) {
+// Called from URC callbacks on the AT event task with mutex_ held. It must not
+// send AT commands: the response could only be parsed by this same task.
+// instance_active_ stays set so Close() still deletes the modem instance.
+void Ml307Http::AbortLocked(NetworkError error) {
+    aborted_ = true;
+    eof_ = true;
+    last_error_ = error;
+    xEventGroupSetBits(event_group_handle_, ML307_HTTP_EVENT_ERROR);
+    cv_.notify_all();
+}
+
+NetworkResult<int> Ml307Http::Read(char* buffer, size_t buffer_size) {
     std::unique_lock<std::mutex> lock(mutex_);
-    
+
+    if (aborted_) {
+        return FailValue<int>(last_error_);
+    }
     if (eof_ && body_.empty()) {
         return 0;
     }
-    
-    // 使用条件变量等待数据
+
     auto timeout = std::chrono::milliseconds(timeout_ms_);
-    bool received = cv_.wait_for(lock, timeout, [this] { 
-        return !body_.empty() || eof_; 
+    bool received = cv_.wait_for(lock, timeout, [this] {
+        return !body_.empty() || eof_;
     });
-    
+
     if (!received) {
-        ESP_LOGE(TAG, "Timeout waiting for HTTP content to be received, body_offset: %u, eof: %d", 
+        ESP_LOGE(TAG, "Timeout waiting for HTTP content to be received, body_offset: %u, eof: %d",
                  body_offset_, eof_);
-        return -1;
+        return FailValue<int>(NetworkError::Timeout());
     }
-    if (!instance_active_) {
-        return -1;
+    if (!instance_active_ || aborted_) {
+        return FailValue<int>(last_error_.empty() ? NetworkError::ServerDisconnected() : last_error_);
     }
-    
+
     size_t bytes_to_read = std::min(body_.size(), buffer_size);
     std::memcpy(buffer, body_.data(), bytes_to_read);
     body_.erase(0, bytes_to_read);
-    
-    return bytes_to_read;
+
+    return static_cast<int>(bytes_to_read);
 }
 
-int Ml307Http::Write(const char* buffer, size_t buffer_size) {
-    if (buffer_size == 0) { // FIXME: 模组好像不支持发送空数据
+NetworkResult<int> Ml307Http::Write(const char* buffer, size_t buffer_size) {
+    if (buffer_size == 0) {  // FIXME: modem does not support sending empty data
         std::string command = "AT+MHTTPCONTENT=" + std::to_string(http_id_) + ",0,2,\"0D0A\"";
-        at_uart_->SendCommand(command);
+        if (auto result = at_uart_->SendCommand(command); !result) {
+            return FailValue<int>(result.error().ToNetworkError());
+        }
         return 0;
     }
 
-    // Every time no more than 4KB of data can be sent
     const size_t max_chunk_size = 4096;
     size_t buffer_sent = 0;
     while (buffer_sent < buffer_size) {
         size_t buffer_chunk_size = std::min(buffer_size - buffer_sent, max_chunk_size);
         std::string command = "AT+MHTTPCONTENT=" + std::to_string(http_id_) + ",1," + std::to_string(buffer_chunk_size);
-        if (!at_uart_->SendCommandWithData(command, 1000, true, buffer + buffer_sent, buffer_chunk_size)) {
-            return buffer_sent;
+        if (auto result = at_uart_->SendCommandWithData(command, 1000, true, buffer + buffer_sent, buffer_chunk_size);
+            !result) {
+            return FailValue<int>(result.error().ToNetworkError());
         }
         buffer_sent += buffer_chunk_size;
     }
-    return buffer_sent;
+    return static_cast<int>(buffer_sent);
 }
 
 Ml307Http::~Ml307Http() {
@@ -152,14 +176,15 @@ void Ml307Http::SetKeepAlive(bool enable) {
 }
 
 void Ml307Http::ParseResponseHeaders(const std::string& headers) {
-    std::istringstream iss(headers);
-    std::string line;
-    while (std::getline(iss, line)) {
-        std::istringstream line_iss(line);
-        std::string key, value;
-        std::getline(line_iss, key, ':');
-        std::getline(line_iss, value);
-    
+    std::string_view remaining(headers);
+    while (!remaining.empty()) {
+        const auto end = remaining.find('\n');
+        const auto line = remaining.substr(0, end);
+        const auto separator = line.find(':');
+        std::string key(line.substr(0, separator));
+        std::string value(separator == std::string_view::npos ? std::string_view{}
+                                                              : line.substr(separator + 1));
+
         // 去除前后空格
         key.erase(0, key.find_first_not_of(" \t"));
         key.erase(key.find_last_not_of(" \t") + 1);
@@ -173,12 +198,21 @@ void Ml307Http::ParseResponseHeaders(const std::string& headers) {
             response_chunked_ = true;
             ESP_LOGI(TAG, "Found chunked transfer encoding");
         }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(end + 1);
     }
 }
 
-bool Ml307Http::Open(const std::string& method, const std::string& url) {
+NetworkResult<> Ml307Http::Open(const std::string& method, const std::string& url) {
     method_ = method;
     url_ = url;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        aborted_ = false;
+    }
+    xEventGroupClearBits(event_group_handle_, ML307_HTTP_EVENT_ERROR);
     
     // 判断是否为需要发送内容的HTTP方法
     bool method_supports_content = (method_ == "POST" || method_ == "PUT");
@@ -199,37 +233,52 @@ bool Ml307Http::Open(const std::string& method, const std::string& url) {
     } else {
         // URL格式不正确
         ESP_LOGE(TAG, "Invalid URL format");
-        return false;
+        return Fail(NetworkError::InvalidArgument());
     }
 
     // 创建HTTP连接
     std::string command = "AT+MHTTPCREATE=\"" + protocol_ + "://" + host_ + "\"";
-    if (!at_uart_->SendCommand(command)) {
-        ESP_LOGE(TAG, "Failed to create HTTP connection");
-        return false;
+    if (auto result = at_uart_->SendCommand(command); !result) {
+        ESP_LOGE(TAG, "Failed to create HTTP connection: %s", result.error().ToString().c_str());
+        return Fail(result.error().ToNetworkError());
     }
 
     auto bits = xEventGroupWaitBits(event_group_handle_, ML307_HTTP_EVENT_INITIALIZED, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms_));
     if (!(bits & ML307_HTTP_EVENT_INITIALIZED)) {
         ESP_LOGE(TAG, "Timeout waiting for HTTP connection to be created");
-        return false;
+        return Fail(NetworkError::Timeout());
     }
     request_chunked_ = method_supports_content && !content_.has_value();
     ESP_LOGI(TAG, "HTTP connection created, ID: %d, protocol: %s, host: %s", http_id_, protocol_.c_str(), host_.c_str());
 
+    auto send_config_command = [this](const std::string& command) -> NetworkResult<> {
+        if (auto result = at_uart_->SendCommand(command); !result) {
+            ESP_LOGE(TAG, "Failed to configure HTTP request: %s", result.error().ToString().c_str());
+            Close();
+            return Fail(result.error().ToNetworkError());
+        }
+        return {};
+    };
+
     if (protocol_ == "https") {
         command = "AT+MHTTPCFG=\"ssl\"," + std::to_string(http_id_) + ",1,0";
-        at_uart_->SendCommand(command);
+        if (auto result = send_config_command(command); !result) {
+            return result;
+        }
     }
 
     if (request_chunked_) {
         command = "AT+MHTTPCFG=\"chunked\"," + std::to_string(http_id_) + ",1";
-        at_uart_->SendCommand(command);
+        if (auto result = send_config_command(command); !result) {
+            return result;
+        }
     }
 
     // Set HEX encoding OFF
     command = "AT+MHTTPCFG=\"encoding\"," + std::to_string(http_id_) + ",0,0";
-    at_uart_->SendCommand(command);
+    if (auto result = send_config_command(command); !result) {
+        return result;
+    }
 
     // Set timeout (seconds): connect timeout, response timeout, input timeout
     // sprintf(command, "AT+MHTTPCFG=\"timeout\",%d,%d,%d,%d", http_id_, timeout_ms_ / 1000, timeout_ms_ / 1000, timeout_ms_ / 1000);
@@ -240,19 +289,27 @@ bool Ml307Http::Open(const std::string& method, const std::string& url) {
         auto line = it->first + ": " + it->second;
         bool is_last = std::next(it) == headers_.end();
         command = "AT+MHTTPHEADER=" + std::to_string(http_id_) + "," + std::to_string(is_last ? 0 : 1) + "," + std::to_string(line.size()) + ",\"" + line + "\"";
-        at_uart_->SendCommand(command);
+        if (auto result = send_config_command(command); !result) {
+            return result;
+        }
     }
 
     if (method_supports_content && content_.has_value()) {
         command = "AT+MHTTPCONTENT=" + std::to_string(http_id_) + ",0," + std::to_string(content_.value().size());
         auto& content = content_.value();
-        at_uart_->SendCommandWithData(command, 1000, true, content.data(), content.size());
+        if (auto result = at_uart_->SendCommandWithData(command, 1000, true, content.data(), content.size()); !result) {
+            ESP_LOGE(TAG, "Failed to send HTTP content: %s", result.error().ToString().c_str());
+            Close();
+            return Fail(result.error().ToNetworkError());
+        }
         content_ = std::nullopt;
     }
 
     // Set HEX encoding ON
     command = "AT+MHTTPCFG=\"encoding\"," + std::to_string(http_id_) + ",1,1";
-    at_uart_->SendCommand(command);
+    if (auto result = send_config_command(command); !result) {
+        return result;
+    }
 
     // Send request
     // method to value: 1. GET 2. POST 3. PUT 4. DELETE 5. HEAD
@@ -265,31 +322,35 @@ bool Ml307Http::Open(const std::string& method, const std::string& url) {
         }
     }
     command = "AT+MHTTPREQUEST=" + std::to_string(http_id_) + "," + std::to_string(method_value) + ",0,";
-    if (!at_uart_->SendCommand(command + at_uart_->EncodeHex(path_))) {
-        ESP_LOGE(TAG, "Failed to send HTTP request");
-        return false;
+    if (auto result = at_uart_->SendCommand(command + at_uart_->EncodeHex(path_)); !result) {
+        ESP_LOGE(TAG, "Failed to send HTTP request: %s", result.error().ToString().c_str());
+        return Fail(result.error().ToNetworkError());
     }
 
     if (request_chunked_) {
         auto bits = xEventGroupWaitBits(event_group_handle_, ML307_HTTP_EVENT_IND, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms_));
         if (!(bits & ML307_HTTP_EVENT_IND)) {
             ESP_LOGE(TAG, "Timeout waiting for HTTP IND");
-            return false;
+            return Fail(NetworkError::Timeout());
         }
     }
-    return true;
+    return {};
 }
 
-bool Ml307Http::FetchHeaders() {
-    // Wait for headers
-    auto bits = xEventGroupWaitBits(event_group_handle_, ML307_HTTP_EVENT_HEADERS_RECEIVED | ML307_HTTP_EVENT_ERROR, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms_));
+NetworkResult<> Ml307Http::FetchHeaders() {
+    auto bits = xEventGroupWaitBits(event_group_handle_,
+                                    ML307_HTTP_EVENT_HEADERS_RECEIVED | ML307_HTTP_EVENT_ERROR, pdTRUE,
+                                    pdFALSE, pdMS_TO_TICKS(timeout_ms_));
     if (bits & ML307_HTTP_EVENT_ERROR) {
         ESP_LOGE(TAG, "HTTP request error: %s", ErrorCodeToString(error_code_).c_str());
-        return false;
+        if (last_error_.empty()) {
+            last_error_ = NetworkError::FromMl307Http(error_code_);
+        }
+        return std::unexpected(last_error_);
     }
     if (!(bits & ML307_HTTP_EVENT_HEADERS_RECEIVED)) {
         ESP_LOGE(TAG, "Timeout waiting for HTTP headers to be received");
-        return false;
+        return Fail(NetworkError::Timeout());
     }
 
     auto it = response_headers_.find("Content-Length");
@@ -298,13 +359,13 @@ bool Ml307Http::FetchHeaders() {
     }
 
     ESP_LOGI(TAG, "HTTP request successful, status code: %d", status_code_);
-    return true;
+    return {};
 }
 
-int Ml307Http::GetStatusCode() {
+NetworkResult<int> Ml307Http::GetStatusCode() {
     if (status_code_ == -1) {
-        if (!FetchHeaders()) {
-            return -1;
+        if (auto result = FetchHeaders(); !result) {
+            return std::unexpected(result.error());
         }
     }
     return status_code_;
@@ -335,16 +396,14 @@ std::string Ml307Http::ReadAll() {
     return body_;
 }
 
-int Ml307Http::GetLastError() {
-    return error_code_;
-}
-
 void Ml307Http::Close() {
     if (!instance_active_) {
         return;
     }
     std::string command = "AT+MHTTPDEL=" + std::to_string(http_id_);
-    at_uart_->SendCommand(command);
+    if (auto result = at_uart_->SendCommand(command); !result) {
+        ESP_LOGW(TAG, "Failed to close HTTP connection: %s", result.error().ToString().c_str());
+    }
 
     instance_active_ = false;
     eof_ = true;

@@ -1,50 +1,75 @@
-# ML307 / Quectel-E Series Cat.1 AT Modem (v3.0)
+# ML307 / Quectel-E Series Cat.1 AT Modem (v3.8.1)
 
-这是一个适用于 ML307R / EC801E / NT26K LTE Cat.1 模组的组件。
-本项目最初为 https://github.com/78/xiaozhi-esp32 项目创建。
+English | [简体中文](README_zh.md)
 
-出现 UART_FIFO_OVF 需要设置 CONFIG_UART_ISR_IN_IRAM=y，其他 IO 如 LVGL 放在 CPU1
+ESP-IDF component for ML307R / EC801E / NT26K LTE Cat.1 modules.
+Originally created for https://github.com/78/xiaozhi-esp32.
 
-## 🆕 版本 3.5 新特性
+If you see `UART_FIFO_OVF`, set `CONFIG_UART_ISR_IN_IRAM=y` and keep heavy I/O such as LVGL on CPU1.
 
-- **低功耗模式支持**: 支持模组进入低功耗模式，大幅降低待机功耗
-- **DTR 唤醒功能**: DTR 引脚用于 MCU 唤醒 4G 模组
-- **RI 唤醒功能**: RI 引脚用于 4G 模组唤醒 MCU
-- **超低待机功耗**: EC801E 实测驻网待机电流 1~2mA
+Requires **C++23** (`std::expected`) and **ESP-IDF >= 5.5.2**.
 
-> **注意**: 使用低功耗模式需要开启以下配置：
-> - `CONFIG_PM_ENABLE=y`
-> - `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`
+Version 3.8.1 removes C++ string streams from AT argument and ML307 HTTP response header parsing, allowing applications without other stream usage to discard iostream/locale code.
 
-## 🆕 版本 3.0 新特性
+Version 3.8.1 requires **uart-uhci ^0.4.1** on non-ESP32 targets, including compatibility with the GDMA API in ESP-IDF maintenance branches, and can share it with uart-eth-modem 0.7.x. Public AT APIs are unchanged. `WebSocket` adds `OnPing()`/`SendPong()` so that callers on AT modems can send the Pong outside the AT event task. The built-in HTTP/1.1 client used by the ESP and EC801E backends reports an early close immediately instead of waiting for the full timeout. UART transmission has a separate timeout based on 8N1 wire time plus 1000 ms; the command timeout still controls waiting for the modem response. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-- **自动模组检测**: 自动识别 ML307 和 EC801E 模组
-- **统一接口**: 通过 `NetworkInterface` 基类提供一致的API
-- **智能内存管理**: 使用 `std::unique_ptr` 确保内存安全
-- **简化的API**: 更加直观和易用的接口设计
+## What's New in 3.7
 
-## 功能特性
+- **Structured errors**: sync APIs return `NetworkResult<>` / `AtResult` (`std::expected`). `bool` + `GetLastError()` is gone.
+- **Actionable failure reasons**: DNS, timeout, TLS, auth, CME, and similar failures map to `NetworkErrc`. `ToString()` is safe to show to users.
+- **Async errors use callbacks**: WebSocket `OnError` receives `const NetworkError&`; MQTT `OnError` still receives a readable string.
 
-- AT 命令
+```cpp
+auto opened = http->Open("GET", "https://example.com/ota.json");
+if (!opened) {
+    // e.g. "DNS resolution failed (dns_failed, native=1)"
+    ESP_LOGE(TAG, "OTA request failed: %s", opened.error().ToString().c_str());
+    return;
+}
+```
+
+## What's New in 3.5
+
+- Low-power mode for the cellular module
+- DTR pin wakes the 4G module from the MCU
+- RI pin wakes the MCU from the 4G module
+- EC801E idle current on-network is about 1–2 mA
+
+Enable these options for low-power mode:
+
+- `CONFIG_PM_ENABLE=y`
+- `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`
+
+## What's New in 3.0
+
+- Automatic module detection for ML307 and EC801E
+- Shared `NetworkInterface` API
+- `std::unique_ptr` ownership
+- Simpler client creation
+
+## Features
+
+- AT commands
 - MQTT / MQTTS
 - HTTP / HTTPS
 - TCP / SSL TCP
 - UDP
 - WebSocket
-- 自动模组检测和初始化
+- Automatic module detect and init
+- Structured network / AT errors
 
-## 支持的模组
+## Supported Modules
 
 - ML307R
 - ML307A
 - EC801E \*
 - NT26K \*
 
-\* 需要在购买时咨询是否已烧录支持 SSL TCP 的固件
+\* Confirm with the vendor that the firmware includes SSL TCP support.
 
-## 快速开始
+## Quick Start
 
-### 基础用法
+### Basic Usage
 
 ```cpp
 #include "esp_log.h"
@@ -53,369 +78,427 @@
 static const char *TAG = "ML307_DEMO";
 
 extern "C" void app_main(void) {
-    // 自动检测并初始化模组
-    auto modem = AtModem::Detect(GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15, 921600);
-    
-    if (!modem) {
-        ESP_LOGE(TAG, "模组检测失败");
+    auto detected = AtModem::Detect(GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15, 921600);
+    if (!detected) {
+        ESP_LOGE(TAG, "Modem detect failed: %s", detected.error().ToString().c_str());
         return;
     }
-    
-    // 设置网络状态回调
+    auto modem = std::move(*detected);
+
     modem->OnNetworkStateChanged([](bool ready) {
-        ESP_LOGI(TAG, "网络状态: %s", ready ? "已连接" : "已断开");
+        ESP_LOGI(TAG, "Network: %s", ready ? "ready" : "down");
     });
-    
-    // 等待网络就绪
+
     NetworkStatus status = modem->WaitForNetworkReady(30000);
     if (status != NetworkStatus::Ready) {
-        ESP_LOGE(TAG, "网络连接失败");
+        ESP_LOGE(TAG, "Network not ready");
         return;
     }
-    
-    // 打印模组信息
-    ESP_LOGI(TAG, "模组版本: %s", modem->GetModuleRevision().c_str());
+
+    ESP_LOGI(TAG, "Revision: %s", modem->GetModuleRevision().c_str());
     ESP_LOGI(TAG, "IMEI: %s", modem->GetImei().c_str());
     ESP_LOGI(TAG, "ICCID: %s", modem->GetIccid().c_str());
-    ESP_LOGI(TAG, "运营商: %s", modem->GetCarrierName().c_str());
-    ESP_LOGI(TAG, "信号强度: %d", modem->GetCsq());
+    ESP_LOGI(TAG, "Carrier: %s", modem->GetCarrierName().c_str());
+    ESP_LOGI(TAG, "CSQ: %d", modem->GetCsq());
 }
 ```
 
-### HTTP 客户端
+### HTTP Client
 
 ```cpp
 void TestHttp(std::unique_ptr<AtModem>& modem) {
-    ESP_LOGI(TAG, "开始 HTTP 测试");
-
-    // 创建 HTTP 客户端
     auto http = modem->CreateHttp(0);
-    
-    // 设置请求头
-    http->SetHeader("User-Agent", "Xiaozhi/3.0.0");
+    http->SetHeader("User-Agent", "Xiaozhi/3.7.0");
     http->SetTimeout(10000);
-    
-    // 发送 GET 请求
-    if (http->Open("GET", "https://httpbin.org/json")) {
-        ESP_LOGI(TAG, "HTTP 状态码: %d", http->GetStatusCode());
-        ESP_LOGI(TAG, "响应内容长度: %zu bytes", http->GetBodyLength());
-        
-        // 读取响应内容
-        std::string response = http->ReadAll();
-        ESP_LOGI(TAG, "响应内容: %s", response.c_str());
-        
-        http->Close();
-    } else {
-        ESP_LOGE(TAG, "HTTP 请求失败");
+
+    auto opened = http->Open("GET", "https://httpbin.org/json");
+    if (!opened) {
+        ESP_LOGE(TAG, "HTTP open failed: %s", opened.error().ToString().c_str());
+        return;
     }
-    
-    // unique_ptr 会自动释放内存，无需手动 delete
+
+    auto status = http->GetStatusCode();
+    if (!status) {
+        ESP_LOGE(TAG, "HTTP status failed: %s", status.error().ToString().c_str());
+        return;
+    }
+    ESP_LOGI(TAG, "HTTP status: %d, body: %zu bytes", *status, http->GetBodyLength());
+
+    std::string response = http->ReadAll();
+    ESP_LOGI(TAG, "Body: %s", response.c_str());
+    http->Close();
 }
 ```
 
-### MQTT 客户端
+`Read()` returns the number of bytes on success (`0` means EOF) and a `NetworkError` on failure:
+
+```cpp
+char buffer[512];
+while (true) {
+    auto n = http->Read(buffer, sizeof(buffer));
+    if (!n) {
+        ESP_LOGE(TAG, "HTTP read failed: %s", n.error().ToString().c_str());
+        break;
+    }
+    if (*n == 0) {
+        break;
+    }
+    // consume buffer[0 .. *n)
+}
+```
+
+### MQTT Client
 
 ```cpp
 void TestMqtt(std::unique_ptr<AtModem>& modem) {
-    ESP_LOGI(TAG, "开始 MQTT 测试");
-
-    // 创建 MQTT 客户端
     auto mqtt = modem->CreateMqtt(0);
-    
-    // 设置回调函数
+
     mqtt->OnConnected([]() {
-        ESP_LOGI(TAG, "MQTT 连接成功");
+        ESP_LOGI(TAG, "MQTT connected");
     });
-    
     mqtt->OnDisconnected([]() {
-        ESP_LOGI(TAG, "MQTT 连接断开");
+        ESP_LOGI(TAG, "MQTT disconnected");
     });
-    
     mqtt->OnMessage([](const std::string& topic, const std::string& payload) {
-        ESP_LOGI(TAG, "收到消息 [%s]: %s", topic.c_str(), payload.c_str());
+        ESP_LOGI(TAG, "MQTT [%s]: %s", topic.c_str(), payload.c_str());
     });
-    
-    // 连接到 MQTT 代理
-    if (mqtt->Connect("broker.emqx.io", 1883, "esp32_client", "", "")) {
-        // 订阅主题
-        mqtt->Subscribe("test/esp32/message");
-        
-        // 发布消息
-        mqtt->Publish("test/esp32/hello", "Hello from ESP32!");
-        
-        // 等待一段时间接收消息
-        vTaskDelay(pdMS_TO_TICKS(5000));
-        
-        mqtt->Disconnect();
-    } else {
-        ESP_LOGE(TAG, "MQTT 连接失败");
+    mqtt->OnError([](const std::string& error) {
+        ESP_LOGE(TAG, "MQTT error: %s", error.c_str());
+    });
+
+    auto connected = mqtt->Connect("broker.emqx.io", 1883, "esp32_client", "", "");
+    if (!connected) {
+        ESP_LOGE(TAG, "MQTT connect failed: %s", connected.error().ToString().c_str());
+        return;
     }
-    
-    // unique_ptr 会自动释放内存，无需手动 delete
+
+    mqtt->Subscribe("test/esp32/message");
+    mqtt->Publish("test/esp32/hello", "Hello from ESP32!");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    mqtt->Disconnect();
 }
 ```
 
-### WebSocket 客户端
+### WebSocket Client
 
 ```cpp
 void TestWebSocket(std::unique_ptr<AtModem>& modem) {
-    ESP_LOGI(TAG, "开始 WebSocket 测试");
-
-    // 创建 WebSocket 客户端
     auto ws = modem->CreateWebSocket(0);
-    
-    // 设置请求头
     ws->SetHeader("Protocol-Version", "3");
-    
-    // 设置回调函数
+
     ws->OnConnected([]() {
-        ESP_LOGI(TAG, "WebSocket 连接成功");
+        ESP_LOGI(TAG, "WebSocket connected");
     });
-    
     ws->OnData([](const char* data, size_t length, bool binary) {
-        ESP_LOGI(TAG, "收到数据: %.*s", (int)length, data);
+        ESP_LOGI(TAG, "WebSocket data: %.*s", (int)length, data);
     });
-    
     ws->OnDisconnected([]() {
-        ESP_LOGI(TAG, "WebSocket 连接断开");
+        ESP_LOGI(TAG, "WebSocket disconnected");
     });
-    
-    ws->OnError([](int error) {
-        ESP_LOGE(TAG, "WebSocket 错误: %d", error);
+    ws->OnError([](const NetworkError& error) {
+        ESP_LOGE(TAG, "WebSocket error: %s", error.ToString().c_str());
     });
-    
-    // 连接到 WebSocket 服务器
-    if (ws->Connect("wss://echo.websocket.org/")) {
-        // 发送消息
-        for (int i = 0; i < 5; i++) {
-            std::string message = "{\"type\": \"ping\", \"id\": " + std::to_string(i) + "}";
-            ws->Send(message);
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-        
-        ws->Close();
-    } else {
-        ESP_LOGE(TAG, "WebSocket 连接失败");
+
+    auto connected = ws->Connect("wss://echo.websocket.org/");
+    if (!connected) {
+        ESP_LOGE(TAG, "WebSocket connect failed: %s", connected.error().ToString().c_str());
+        return;
     }
-    
-    // unique_ptr 会自动释放内存，无需手动 delete
+
+    for (int i = 0; i < 5; i++) {
+        std::string message = "{\"type\": \"ping\", \"id\": " + std::to_string(i) + "}";
+        ws->Send(message);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ws->Close();
 }
 ```
 
-### TCP 客户端
+### TCP Client
 
 ```cpp
 void TestTcp(std::unique_ptr<AtModem>& modem) {
-    ESP_LOGI(TAG, "开始 TCP 测试");
-
-    // 创建 TCP 客户端
     auto tcp = modem->CreateTcp(0);
-    
-    // 设置数据接收回调
     tcp->OnStream([](const std::string& data) {
-        ESP_LOGI(TAG, "TCP 接收数据: %s", data.c_str());
+        ESP_LOGI(TAG, "TCP recv: %s", data.c_str());
     });
-    
-    // 设置断开连接回调
     tcp->OnDisconnected([]() {
-        ESP_LOGI(TAG, "TCP 连接已断开");
+        ESP_LOGI(TAG, "TCP disconnected");
     });
-    
-    if (tcp->Connect("httpbin.org", 80)) {
-        // 发送 HTTP 请求
-        std::string request = "GET /ip HTTP/1.1\r\nHost: httpbin.org\r\nConnection: close\r\n\r\n";
-        int sent = tcp->Send(request);
-        ESP_LOGI(TAG, "TCP 发送了 %d 字节", sent);
-        
-        // 等待接收响应（通过回调处理）
-        vTaskDelay(pdMS_TO_TICKS(3000));
-        
-        tcp->Disconnect();
-    } else {
-        ESP_LOGE(TAG, "TCP 连接失败");
+
+    auto connected = tcp->Connect("httpbin.org", 80);
+    if (!connected) {
+        ESP_LOGE(TAG, "TCP connect failed: %s", connected.error().ToString().c_str());
+        return;
     }
-    
-    // unique_ptr 会自动释放内存，无需手动 delete
+
+    std::string request = "GET /ip HTTP/1.1\r\nHost: httpbin.org\r\nConnection: close\r\n\r\n";
+    int sent = tcp->Send(request);
+    ESP_LOGI(TAG, "TCP sent %d bytes", sent);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    tcp->Disconnect();
 }
 ```
 
-### UDP 客户端
+### UDP Client
 
 ```cpp
 void TestUdp(std::unique_ptr<AtModem>& modem) {
-    ESP_LOGI(TAG, "开始 UDP 测试");
-
-    // 创建 UDP 客户端
     auto udp = modem->CreateUdp(0);
-    
-    // 设置数据接收回调
     udp->OnMessage([](const std::string& data) {
-        ESP_LOGI(TAG, "UDP 接收数据: %s", data.c_str());
+        ESP_LOGI(TAG, "UDP recv: %s", data.c_str());
     });
-    
-    // 连接到 UDP 服务器
-    if (udp->Connect("8.8.8.8", 53)) {
-        // 发送简单的测试数据
-        std::string test_data = "Hello UDP Server!";
-        int sent = udp->Send(test_data);
-        ESP_LOGI(TAG, "UDP 发送了 %d 字节", sent);
-        
-        // 等待接收响应（通过回调处理）
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        
-        udp->Disconnect();
-    } else {
-        ESP_LOGE(TAG, "UDP 连接失败");
+
+    auto connected = udp->Connect("8.8.8.8", 53);
+    if (!connected) {
+        ESP_LOGE(TAG, "UDP connect failed: %s", connected.error().ToString().c_str());
+        return;
     }
-    
-    // unique_ptr 会自动释放内存，无需手动 delete
+
+    int sent = udp->Send("Hello UDP Server!");
+    ESP_LOGI(TAG, "UDP sent %d bytes", sent);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    udp->Disconnect();
 }
 ```
 
-## 高级用法
+## Error Handling
 
-### 直接访问 AtUart
+Synchronous results are in the return value. Do not call `GetLastError()`; that API was removed.
+
+| Type | Definition | Used by |
+|---|---|---|
+| `NetworkResult<T>` | `std::expected<T, NetworkError>` | HTTP / TCP / UDP / MQTT / WebSocket |
+| `NetworkResult<>` | `std::expected<void, NetworkError>` | `Open()` / `Connect()` |
+| `AtResult` | `std::expected<void, AtError>` | `AtUart::SendCommand()` / `SetBaudRate()` |
+| `AtValue<T>` | `std::expected<T, AtError>` | `AtModem::Detect()` |
+
+`NetworkError` keeps both a category and the native code:
+
+```cpp
+enum class NetworkErrc {
+    InvalidArgument,
+    NotInitialized,
+    Timeout,
+    DnsFailed,
+    ConnectFailed,
+    TlsFailed,
+    ProtocolError,
+    AuthRejected,
+    ServerDisconnected,
+    NetworkUnavailable,
+    TransmitFailed,
+    ReceiveFailed,
+    AtCommandFailed,
+    CmeError,
+    HttpFailed,
+    Unknown,
+};
+
+struct NetworkError {
+    NetworkErrc code;
+    int native;          // errno / esp_err_t / module-specific code
+    const char* Name() const;     // "dns_failed"
+    const char* Message() const;  // "DNS resolution failed"
+    std::string ToString() const; // "DNS resolution failed (dns_failed, native=1)"
+};
+```
+
+Keep `native` for vendor manuals. Prefer `ToString()` or `Message()` in logs and UI.
+
+Branch on the category when you need different retry behavior:
+
+```cpp
+auto opened = http->Open("GET", url);
+if (!opened) {
+    const auto& err = opened.error();
+    switch (err.code) {
+        case NetworkErrc::DnsFailed:
+            ESP_LOGE(TAG, "DNS failed: %s", err.ToString().c_str());
+            break;
+        case NetworkErrc::Timeout:
+            ESP_LOGE(TAG, "Timed out: %s", err.ToString().c_str());
+            break;
+        case NetworkErrc::TlsFailed:
+            ESP_LOGE(TAG, "TLS failed: %s", err.ToString().c_str());
+            break;
+        default:
+            ESP_LOGE(TAG, "Request failed: %s", err.ToString().c_str());
+            break;
+    }
+}
+```
+
+AT errors can be converted to network errors:
+
+```cpp
+auto uart = modem->GetAtUart();
+if (auto result = uart->SendCommand("AT+CSQ", 1000); result) {
+    ESP_LOGI(TAG, "CSQ: %s", uart->GetResponse().c_str());
+} else {
+    NetworkError net = result.error().ToNetworkError();
+    ESP_LOGE(TAG, "AT failed: %s / %s",
+             result.error().ToString().c_str(), net.ToString().c_str());
+}
+```
+
+After a connection is established, later failures go through callbacks:
+
+- WebSocket: `OnError(const NetworkError&)`
+- MQTT: `OnError(const std::string&)`
+- TCP: `OnDisconnected()`
+- Modem: `OnNetworkStateChanged(bool)`
+
+Network attach still uses `NetworkStatus` (SIM / registration / timeout). That is separate from transport-level `NetworkError`:
+
+```cpp
+switch (modem->WaitForNetworkReady(30000)) {
+    case NetworkStatus::Ready:
+        break;
+    case NetworkStatus::ErrorInsertPin:
+        ESP_LOGE(TAG, "SIM missing or PIN error");
+        break;
+    case NetworkStatus::ErrorRegistrationDenied:
+        ESP_LOGE(TAG, "Registration denied");
+        break;
+    case NetworkStatus::ErrorTimeout:
+        ESP_LOGE(TAG, "Network attach timed out");
+        break;
+    default:
+        ESP_LOGE(TAG, "Unknown network attach error");
+        break;
+}
+```
+
+## Advanced Usage
+
+### Direct AtUart Access
 
 ```cpp
 void DirectAtCommand(std::unique_ptr<AtModem>& modem) {
-    // 获取共享的 AtUart 实例
     auto uart = modem->GetAtUart();
-    
-    // 发送自定义 AT 命令
-    if (uart->SendCommand("AT+CSQ", 1000)) {
-        std::string response = uart->GetResponse();
-        ESP_LOGI(TAG, "信号强度查询结果: %s", response.c_str());
+    if (auto result = uart->SendCommand("AT+CSQ", 1000); result) {
+        ESP_LOGI(TAG, "CSQ: %s", uart->GetResponse().c_str());
+    } else {
+        ESP_LOGE(TAG, "AT+CSQ failed: %s", result.error().ToString().c_str());
     }
-    
-    // 可以在多个地方安全地持有 uart 引用
+
     std::shared_ptr<AtUart> my_uart = modem->GetAtUart();
-    // my_uart 可以在其他线程或对象中安全使用
 }
 ```
 
-### 网络状态监控
+### Network State Monitoring
 
 ```cpp
 void MonitorNetwork(std::unique_ptr<AtModem>& modem) {
-    // 监控网络状态变化
     modem->OnNetworkStateChanged([&modem](bool ready) {
         if (ready) {
-            ESP_LOGI(TAG, "网络已就绪");
-            ESP_LOGI(TAG, "信号强度: %d", modem->GetCsq());
-            
-            auto reg_state = modem->GetRegistrationState();
-            ESP_LOGI(TAG, "注册状态: %s", reg_state.ToString().c_str());
+            ESP_LOGI(TAG, "Network ready, CSQ=%d, CEREG=%s",
+                     modem->GetCsq(), modem->GetRegistrationState().ToString().c_str());
         } else {
-            ESP_LOGE(TAG, "网络连接丢失");
+            ESP_LOGE(TAG, "Network lost");
         }
     });
-    
-    // 检查网络状态
-    if (modem->network_ready()) {
-        ESP_LOGI(TAG, "当前网络状态: 已连接");
-    } else {
-        ESP_LOGI(TAG, "当前网络状态: 未连接");
-    }
 }
 ```
 
-### 提前释放网络对象
+### Releasing Clients Early
 
 ```cpp
 void EarlyReleaseExample(std::unique_ptr<AtModem>& modem) {
-    // 创建 HTTP 客户端
     auto http = modem->CreateHttp(0);
-    
-    // 使用完毕后提前释放
     http->Close();
-    http.reset(); // 显式释放内存
-    
-    // 或者让 unique_ptr 在作用域结束时自动释放
+    http.reset();
+
     {
         auto tcp = modem->CreateTcp(0);
-        tcp->Connect("example.com", 80);
-        // 作用域结束时 tcp 自动释放
+        (void)tcp->Connect("example.com", 80);
     }
-    
-    // 此时 tcp 已经自动释放，可以创建新的连接
+
     auto udp = modem->CreateUdp(0);
-    // ...
 }
 ```
 
-## 错误处理
+## Migration (v3.6 → v3.7)
+
+3.7 is not compatible with `bool` / `GetLastError()`. Callers must switch to `std::expected`.
 
 ```cpp
-void HandleErrors(std::unique_ptr<AtModem>& modem) {
-    // 等待网络就绪，处理各种错误情况
-    NetworkStatus status = modem->WaitForNetworkReady(30000);
-    
-    switch (status) {
-        case NetworkStatus::Ready:
-            ESP_LOGI(TAG, "网络连接成功");
-            break;
-        case NetworkStatus::ErrorInsertPin:
-            ESP_LOGE(TAG, "SIM 卡未插入或 PIN 码错误");
-            break;
-        case NetworkStatus::ErrorRegistrationDenied:
-            ESP_LOGE(TAG, "网络注册被拒绝");
-            break;
-        case NetworkStatus::ErrorTimeout:
-            ESP_LOGE(TAG, "网络连接超时");
-            break;
-        default:
-            ESP_LOGE(TAG, "未知网络错误");
-            break;
-    }
+// v3.6
+if (!http->Open("GET", url)) {
+    ESP_LOGE(TAG, "failed, code=%d", http->GetLastError());
+}
+
+// v3.7
+if (auto opened = http->Open("GET", url); !opened) {
+    ESP_LOGE(TAG, "failed: %s", opened.error().ToString().c_str());
 }
 ```
 
-## 迁移指南 (v2.x → v3.0)
+Signature changes:
 
-### 旧版本 (v2.x)
+| API | v3.6 | v3.7 |
+|---|---|---|
+| `AtModem::Detect` | `std::unique_ptr<AtModem>` / `nullptr` | `AtValue<std::unique_ptr<AtModem>>` |
+| `Http::Open` / `Tcp::Connect` / `Udp::Connect` / `Mqtt::Connect` / `WebSocket::Connect` | `bool` | `NetworkResult<>` |
+| `Http::Read` / `Write` / `GetStatusCode` | `int` (negative on failure) | `NetworkResult<int>` |
+| `AtUart::SendCommand` / `SetBaudRate` | `bool` | `AtResult` |
+| `GetLastError()` / `GetCmeErrorCode()` | public API | **removed** |
+| `WebSocket::OnError` | `void(int)` | `void(const NetworkError&)` |
+
+`std::expected` converts to `bool` only explicitly. If a wrapper still returns `bool`, use `.has_value()`:
 
 ```cpp
-// 旧方式：需要明确指定模组类型和GPIO引脚
+return at_uart_->SendCommand("AT+QSCLK=1").has_value();
+```
+
+Dependency:
+
+```yaml
+dependencies:
+  78/esp-ml307: "~3.7.0"
+```
+
+## Migration (v2.x → v3.0)
+
+```cpp
+// v2.x
 Ml307AtModem modem(GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15);
 NetworkStatus status = modem.WaitForNetworkReady();
-
 Ml307Http http(modem);
 http.Open("GET", "https://example.com");
-```
 
-### 新版本 (v3.0)
-
-```cpp
-// 新方式：自动检测模组类型，使用智能指针管理内存
-auto modem = AtModem::Detect(GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15);
+// v3.7
+auto detected = AtModem::Detect(GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15);
+if (!detected) {
+    return;
+}
+auto modem = std::move(*detected);
 NetworkStatus status = modem->WaitForNetworkReady();
-
 auto http = modem->CreateHttp(0);
-http->Open("GET", "https://example.com");
-// 无需手动 delete，unique_ptr 自动管理内存
+if (auto opened = http->Open("GET", "https://example.com"); !opened) {
+    ESP_LOGE(TAG, "%s", opened.error().ToString().c_str());
+}
 ```
 
-## 架构优势
+## Design Notes
 
-1. **自动化**: 无需手动指定模组类型，提高代码通用性
-2. **统一接口**: 不同模组使用相同的API
-3. **代码复用**: 避免重复实现相同功能
-4. **易于维护**: 公共逻辑集中管理
-5. **扩展性**: 便于添加新的模组类型支持
-6. **内存安全**: `std::unique_ptr` 提供自动内存管理，避免内存泄漏
-7. **线程安全**: 支持多线程安全访问
-8. **RAII 原则**: 资源获取即初始化，作用域结束时自动释放
+1. Module type is detected automatically
+2. All modules share the same client API
+3. Sync failures carry a reason, so OTA no longer reports only `code=-1`
+4. `std::unique_ptr` owns protocol clients
+5. New module backends can be added behind `NetworkInterface`
 
-## 注意事项
+## Notes
 
-1. 构造函数已变化，现在使用 `AtModem::Detect()` 方法
-2. 协议客户端需要通过 `CreateXxx()` 方法创建，返回 `std::unique_ptr`
-3. **无需手动 delete**，`std::unique_ptr` 会自动管理内存
-4. 网络状态通过回调函数异步通知
-5. `GetAtUart()` 返回 `shared_ptr<AtUart>`，支持安全共享
-6. 如果需要提前释放网络对象，可以调用 `.reset()` 方法
-7. 所有网络接口方法现在都有默认参数 `connect_id = -1`
+1. Create the modem with `AtModem::Detect()` and check the `AtValue`
+2. Create protocol clients with `CreateXxx()`; they return `std::unique_ptr`
+3. Sync failures are in the return value; later disconnects and protocol errors use callbacks
+4. `GetAtUart()` returns `shared_ptr<AtUart>` and can be shared safely
+5. Call `.reset()` to release a client early
+6. Network interface methods default to `connect_id = -1`
+7. Translation units need C++23; the component exports `PUBLIC cxx_std_23`
 
-## 作者
+## Author
 
-- 虾哥 Terrence (terrence@tenclass.com)
+- Terrence (terrence@tenclass.com)

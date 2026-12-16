@@ -1,14 +1,12 @@
 #include "ec801e_at_modem.h"
-#include <esp_log.h>
 #include <esp_err.h>
+#include <esp_log.h>
 #include <cassert>
-#include <sstream>
-#include <iomanip>
 #include <cstring>
+#include "ec801e_mqtt.h"
 #include "ec801e_ssl.h"
 #include "ec801e_tcp.h"
 #include "ec801e_udp.h"
-#include "ec801e_mqtt.h"
 #include "http_client.h"
 #include "web_socket.h"
 
@@ -18,9 +16,9 @@
 Ec801EAtModem::Ec801EAtModem(std::shared_ptr<AtUart> at_uart) : AtModem(at_uart) {
     // 子类特定的初始化在这里
     // ATE0 关闭 echo
-    at_uart_->SendCommand("ATE0");
+    static_cast<void>(at_uart_->SendCommand("ATE0"));
     // 设置 URC 端口为 UART1
-    at_uart_->SendCommand("AT+QURCCFG=\"urcport\",\"uart1\"");
+    static_cast<void>(at_uart_->SendCommand("AT+QURCCFG=\"urcport\",\"uart1\""));
 }
 
 std::string Ec801EAtModem::GetIccid() {
@@ -42,11 +40,11 @@ void Ec801EAtModem::HandleUrc(const std::string& command, const std::vector<AtAr
 bool Ec801EAtModem::SetSleepMode(bool enable, int delay_seconds) {
     if (enable) {
         if (delay_seconds > 0) {
-            at_uart_->SendCommand("AT+QSCLKEX=1," + std::to_string(delay_seconds) + ",30");
+            static_cast<void>(at_uart_->SendCommand("AT+QSCLKEX=1," + std::to_string(delay_seconds) + ",30"));
         }
-        return at_uart_->SendCommand("AT+QSCLK=1");
+        return at_uart_->SendCommand("AT+QSCLK=1").has_value();
     } else {
-        return at_uart_->SendCommand("AT+QSCLK=0");
+        return at_uart_->SendCommand("AT+QSCLK=0").has_value();
     }
 }
 

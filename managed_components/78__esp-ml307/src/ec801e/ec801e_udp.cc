@@ -17,7 +17,7 @@ Ec801EUdp::Ec801EUdp(std::shared_ptr<AtUart> at_uart, int udp_id) : at_uart_(at_
                     xEventGroupClearBits(event_group_handle_, EC801E_UDP_DISCONNECTED | EC801E_UDP_ERROR);
                     xEventGroupSetBits(event_group_handle_, EC801E_UDP_CONNECTED);
                 } else {
-                    last_error_ = arguments[1].int_value;  // Store error code from QIOPEN response
+                    last_error_ = NetworkError::FromEc801ESocket(arguments[1].int_value);
                     xEventGroupSetBits(event_group_handle_, EC801E_UDP_ERROR);
                 }
             }
@@ -50,8 +50,10 @@ Ec801EUdp::Ec801EUdp(std::shared_ptr<AtUart> at_uart, int udp_id) : at_uart_(at_
                 xEventGroupSetBits(event_group_handle_, EC801E_UDP_INITIALIZED);
             }
         } else if (command == "FIFO_OVERFLOW") {
+            // Runs on the AT event task: sending AT+QICLOSE here would wait on
+            // this task until timeout. Disconnect()/Connect() close the socket.
             xEventGroupSetBits(event_group_handle_, EC801E_UDP_ERROR);
-            Disconnect();
+            connected_ = false;
         }
     });
 }
@@ -64,38 +66,42 @@ Ec801EUdp::~Ec801EUdp() {
     }
 }
 
-bool Ec801EUdp::Connect(const std::string& host, int port) {
+NetworkResult<> Ec801EUdp::Connect(const std::string& host, int port) {
     // Clear bits
     xEventGroupClearBits(event_group_handle_, EC801E_UDP_CONNECTED | EC801E_UDP_DISCONNECTED | EC801E_UDP_ERROR);
 
     // Keep data in one line; Use HEX encoding in response
-    at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\",1;+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,1");
+    static_cast<void>(at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\",1;+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,1"));
 
     // 检查这个 id 是否已经连接
     std::string command = "AT+QISTATE=1," + std::to_string(udp_id_);
-    at_uart_->SendCommand(command);
+    static_cast<void>(at_uart_->SendCommand(command));
 
     // 断开之前的连接（不触发回调事件）
     if (instance_active_) {
-        at_uart_->SendCommand("AT+QICLOSE=" + std::to_string(udp_id_));
+        static_cast<void>(at_uart_->SendCommand("AT+QICLOSE=" + std::to_string(udp_id_)));
         xEventGroupWaitBits(event_group_handle_, EC801E_UDP_DISCONNECTED, pdTRUE, pdFALSE, UDP_CONNECT_TIMEOUT_MS / portTICK_PERIOD_MS);
         instance_active_ = false;
     }
 
     // 打开 UDP 连接
     command = "AT+QIOPEN=1," + std::to_string(udp_id_) + ",\"UDP\",\"" + host + "\"," + std::to_string(port) + ",0,1";
-    if (!at_uart_->SendCommand(command)) {
-        ESP_LOGE(TAG, "Failed to open UDP connection");
-        return false;
+    if (auto result = at_uart_->SendCommand(command); !result) {
+        ESP_LOGE(TAG, "Failed to open UDP connection: %s", result.error().ToString().c_str());
+        return Fail(result.error().ToNetworkError());
     }
 
     // 等待连接完成
     auto bits = xEventGroupWaitBits(event_group_handle_, EC801E_UDP_CONNECTED | EC801E_UDP_ERROR, pdTRUE, pdFALSE, UDP_CONNECT_TIMEOUT_MS / portTICK_PERIOD_MS);
     if (bits & EC801E_UDP_ERROR) {
         ESP_LOGE(TAG, "Failed to connect to %s:%d", host.c_str(), port);
-        return false;
+        return Fail(last_error_);
     }
-    return true;
+    if (!(bits & EC801E_UDP_CONNECTED)) {
+        ESP_LOGE(TAG, "Timeout connecting to %s:%d", host.c_str(), port);
+        return Fail(NetworkError::Timeout());
+    }
+    return {};
 }
 
 
@@ -139,8 +145,4 @@ int Ec801EUdp::Send(const std::string& data) {
     }
 
     return data.size();
-}
-
-int Ec801EUdp::GetLastError() {
-    return last_error_;
 }

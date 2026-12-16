@@ -9,10 +9,11 @@ files:
   exclude:
   - .git
   - dist
+  - tests/**
 license: MIT
 repository: git://github.com/78/esp-wifi-connect.git
 repository_info:
-  commit_sha: c24b97c194e6b4a1d7be0237b3c28980661cac1e
+  commit_sha: 77095063d77e7705f68e95005c43ed73582233ce
   path: .
 url: https://github.com/78/esp-wifi-connect
-version: 3.2.2
+version: 3.3.3
