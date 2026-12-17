@@ -35,7 +35,7 @@ config CUSTOM_ASSETS_FILE
 
 choice
     prompt "Default Language"
-    default LANGUAGE_EN_US
+    default LANGUAGE_ZH_CN
     help
         Select device display language
 
@@ -129,13 +129,20 @@ choice BOARD_TYPE
     default BOARD_TYPE_XMINI_C3_V3 if IDF_TARGET_ESP32C3
     default BOARD_TYPE_ESP_SENSAIRSHUTTLE if IDF_TARGET_ESP32C5
     default BOARD_TYPE_WAVESHARE_ESP32_C6_TOUCH_AMOLED_2_06 if IDF_TARGET_ESP32C6
-    default BOARD_TYPE_BREAD_COMPACT_WIFI if IDF_TARGET_ESP32S3
+    default BOARD_TYPE_BAJI_TOUCH_LCD_2_1_ML307 if IDF_TARGET_ESP32S3
     default BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD if IDF_TARGET_ESP32P4
     default BOARD_TYPE_ESP32_S31_FUNCTION_COREBOARD_1 if IDF_TARGET_ESP32S31
     help
         Select the physical board hardware implementation.
         The OTA board type and firmware variant name are configured separately.
 
+    # ESP32-S3 优先显示两款 BAJI 板卡，其余板卡保留原有顺序。
+    config BOARD_TYPE_BAJI_TOUCH_LCD_2_1_ML307
+        bool "BAJI Touch LCD 2.1 ML307 + Wi-Fi (360x360)"
+        depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_BAJI_TOUCH_LCD_2_1_WIFI
+        bool "BAJI Touch LCD 2.1 Wi-Fi (360x360)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_ATK_DNESP32S3
         bool "Alientek ATK-DNESP32S3 Development Board (正点原子)"
         depends on IDF_TARGET_ESP32S3
@@ -986,6 +993,7 @@ config USE_MULTILINE_CHAT_MESSAGE
 
 choice WAKE_WORD_TYPE
     prompt "Wake Word Implementation Type"
+    default USE_CUSTOM_WAKE_WORD
     default WAKE_WORD_DISABLED
     help
         Choose the type of wake word implementation to use.

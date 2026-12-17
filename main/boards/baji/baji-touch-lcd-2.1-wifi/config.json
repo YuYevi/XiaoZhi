@@ -1,0 +1,14 @@
+{
+    "manufacturer": "baji",
+    "type": "baji-touch-lcd-2.1-wifi",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "baji-touch-lcd-2.1-wifi",
+            "sdkconfig_append": [],
+            "build_options": {
+                "wifi_provisioning": "blufi"
+            }
+        }
+    ]
+}
