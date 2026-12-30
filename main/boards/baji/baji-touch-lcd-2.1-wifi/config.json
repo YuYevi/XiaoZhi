@@ -5,13 +5,7 @@
     "builds": [
         {
             "name": "baji-touch-lcd-2.1-wifi",
-            "sdkconfig_append": [
-                "CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y",
-                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/32m.csv\"",
-                "CONFIG_IDF_EXPERIMENTAL_FEATURES=y",
-                "CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y",
-                "CONFIG_ESPTOOLPY_FLASH_MODE_AUTO_DETECT=n"
-            ]
+            "sdkconfig_append": []
         }
     ]
 }
