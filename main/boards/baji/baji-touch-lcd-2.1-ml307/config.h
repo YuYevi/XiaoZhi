@@ -6,6 +6,9 @@
 #include <driver/spi_master.h>
 #include <esp_io_expander_tca9554.h>
 
+// 默认网络：1 = 4G（ML307），0 = Wi-Fi；NVS 已保存的网络选择优先。
+#define DEFAULT_NETWORK_TYPE 0
+
 /* ==================== 音频配置 ==================== */
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000

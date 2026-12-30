@@ -275,7 +275,7 @@ private:
     }
 
 public:
-    BajiTouchLcdMl307() : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN) {
+    BajiTouchLcdMl307() : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
         ESP_ERROR_CHECK(gpio_reset_pin(PWR_Control_PIN));
         ESP_ERROR_CHECK(gpio_set_level(PWR_Control_PIN, 1));
         ESP_ERROR_CHECK(gpio_set_direction(PWR_Control_PIN, GPIO_MODE_OUTPUT));

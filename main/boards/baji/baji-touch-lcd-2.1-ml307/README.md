@@ -1,6 +1,8 @@
 # baji-touch-lcd-2.1-ml307
 
-使用项目的 `DualNetworkBoard`，首次启动默认使用 ML307。长按 BOOT 约 2 秒，设备保存网络选择并重启，在 Wi-Fi 与 4G 之间切换。每次只启动所选的网络。
+在 `config.h` 中设置 `DEFAULT_NETWORK_TYPE` 后重新构建。设为 `0` 时首次启动使用 Wi-Fi，设为 `1` 时使用 ML307 4G（默认）。
+
+长按 BOOT 约 2 秒可切换网络。`DualNetworkBoard` 将选择保存到 NVS 的 `network/type` 并重启。只要该值存在，设备就优先使用上次选择，即使重新刷入改过默认值的固件也一样。
 
 ML307 的 TX、RX、DTR 按 ESP32-S3 侧命名，分别接 GPIO47、48、38。TCA9554 的 P0、P1 经 Q7、Q6 反相控制复位和开机。选择 4G 时，P1 输出 1 秒高电平开机脉冲。
 
