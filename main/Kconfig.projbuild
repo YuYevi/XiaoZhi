@@ -160,6 +160,12 @@ choice BOARD_TYPE
     config BOARD_TYPE_ATK_DNESP32S3M_WIFI
         bool "Alientek ATK-DNESP32S3M Wi-Fi (正点原子)"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_BAJI_TOUCH_LCD_2_1_WIFI
+        bool "Baji Touch LCD 2.1 Wi-Fi"
+        depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_BAJI_TOUCH_LCD_2_1_ML307
+        bool "Baji Touch LCD 2.1 Wi-Fi + ML307 4G"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_BREAD_COMPACT_ESP32
         bool "Bread Compact ESP32 DevKit (面包板)"
         depends on IDF_TARGET_ESP32
