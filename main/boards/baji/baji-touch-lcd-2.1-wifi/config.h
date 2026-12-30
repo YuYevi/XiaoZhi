@@ -43,8 +43,8 @@
 #define DISPLAY_MIRROR_Y    false
 #define DISPLAY_SWAP_XY     false
 
-#define QSPI_LCD_H_RES           DISPLAY_WIDTH
-#define QSPI_LCD_V_RES           DISPLAY_HEIGHT
+#define QSPI_LCD_H_RES           360
+#define QSPI_LCD_V_RES           360
 #define QSPI_LCD_BIT_PER_PIXEL   16
 
 #define QSPI_LCD_HOST           SPI2_HOST
@@ -74,13 +74,12 @@
 
 #define TAIJIPI_ST77916_PANEL_BUS_QSPI_CONFIG(sclk, d0, d1, d2, d3, max_trans_sz) \
     {                                                                             \
-        .data0_io_num = d0,                                                       \
-        .data1_io_num = d1,                                                       \
-        .sclk_io_num = sclk,                                                      \
-        .data2_io_num = d2,                                                       \
-        .data3_io_num = d3,                                                       \
+        .data0_io_num    = d0,                                                    \
+        .data1_io_num    = d1,                                                    \
+        .sclk_io_num     = sclk,                                                  \
+        .data2_io_num    = d2,                                                    \
+        .data3_io_num    = d3,                                                    \
         .max_transfer_sz = max_trans_sz,                                          \
     }
-// clang-format on
 
 #endif  // _BOARD_CONFIG_H_
