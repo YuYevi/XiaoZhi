@@ -149,14 +149,14 @@ private:
     }
 
     void InitializeSpi() {
-        spi_bus_config_t bus = {};
-        bus.sclk_io_num = QSPI_PIN_NUM_LCD_PCLK;
-        bus.data0_io_num = QSPI_PIN_NUM_LCD_DATA0;
-        bus.data1_io_num = QSPI_PIN_NUM_LCD_DATA1;
-        bus.data2_io_num = QSPI_PIN_NUM_LCD_DATA2;
-        bus.data3_io_num = QSPI_PIN_NUM_LCD_DATA3;
-        bus.max_transfer_sz = QSPI_LCD_H_RES * 80 * sizeof(uint16_t);
-        ESP_ERROR_CHECK(spi_bus_initialize(QSPI_LCD_HOST, &bus, SPI_DMA_CH_AUTO));
+        const spi_bus_config_t bus_config = TAIJIPI_ST77916_PANEL_BUS_QSPI_CONFIG(
+            QSPI_PIN_NUM_LCD_PCLK, 
+            QSPI_PIN_NUM_LCD_DATA0, 
+            QSPI_PIN_NUM_LCD_DATA1,
+            QSPI_PIN_NUM_LCD_DATA2, 
+            QSPI_PIN_NUM_LCD_DATA3, 
+            QSPI_LCD_H_RES * 80 * sizeof(uint16_t));
+        ESP_ERROR_CHECK(spi_bus_initialize(QSPI_LCD_HOST, &bus_config, SPI_DMA_CH_AUTO));
     }
 
     void InitializeDisplay() {
