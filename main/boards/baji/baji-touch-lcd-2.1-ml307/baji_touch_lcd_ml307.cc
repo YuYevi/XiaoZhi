@@ -1,20 +1,24 @@
-#include <algorithm>
-#include <iterator>
+#include "dual_network_board.h"
 
-#include <esp_lcd_panel_io.h>
-#include <esp_lcd_panel_ops.h>
-
-#include <esp_lcd_st77916.h>
 #include "application.h"
 #include "assets/lang_config.h"
 #include "button.h"
 #include "codecs/es8311_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
-#include "dual_network_board.h"
+
+#include <driver/i2c_master.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_st77916.h>
+#include <esp_log.h>
+#include <algorithm>
+#include "esp_io_expander_tca9554.h"
+
+#define TAG "baji_touch_lcd_2_1_ml307"
 
 // Baji 2.1-inch QSPI panel, 360 x 360, RGB565.
-static const st77916_lcd_init_cmd_t kBajiPanelInit[] = {
+static const st77916_lcd_init_cmd_t vendor_specific_init_new[] = {
     {0xfe, (const uint8_t[]){0x00}, 0, 0},
     {0xef, (const uint8_t[]){0x00}, 0, 0},
     {0x80, (const uint8_t[]){0x19}, 1, 0},
@@ -104,119 +108,147 @@ public:
     }
 };
 
-class BajiTouchLcdMl307 : public DualNetworkBoard {
+class CustomBoard : public DualNetworkBoard {
 private:
-    i2c_master_bus_handle_t i2c_bus_ = nullptr;
-    LcdDisplay* display_ = nullptr;
-    Button power_button_{PWR_BUTTON_GPIO, false, 5000};
+    i2c_master_bus_handle_t i2c_bus_;
+    esp_io_expander_handle_t io_expander = NULL;
+    LcdDisplay* display_;
+    button_handle_t boot_btn, pwr_btn;
+    button_driver_t boot_btn_driver_ = {};
+    button_driver_t pwr_btn_driver_ = {};
+    button_handle_t vol_up_btn, vol_down_btn;
+    button_driver_t vol_up_btn_driver_ = {};
+    button_driver_t vol_down_btn_driver_ = {};
     uint32_t key_levels_ = KEY_1_EXIO | KEY_2_EXIO;
-
-    esp_io_expander_handle_t io_expander_ = nullptr;
-    Button boot_button_{BOOT_BUTTON_GPIO, false, 2000};
-
-    struct KeyDriver : button_driver_t {
-        BajiTouchLcdMl307* board;
-        uint32_t pin;
-    };
+    static CustomBoard* instance_;
 
     void InitializeI2c() {
-        i2c_master_bus_config_t cfg = {
+        // Initialize I2C peripheral
+        i2c_master_bus_config_t i2c_bus_cfg = {
             .i2c_port = I2C_PORT,
             .sda_io_num = I2C_SDA_IO,
             .scl_io_num = I2C_SCL_IO,
             .clk_source = I2C_CLK_SRC_DEFAULT,
             .glitch_ignore_cnt = 7,
         };
-        ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &i2c_bus_));
+        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
-    void InitializeTca9554() {
-        ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(i2c_bus_, I2C_ADDRESS, &io_expander_));
-        ESP_ERROR_CHECK(
-            esp_io_expander_set_dir(io_expander_, KEY_1_EXIO | KEY_2_EXIO, IO_EXPANDER_INPUT));
-        ESP_ERROR_CHECK(esp_io_expander_set_dir(
-            io_expander_, PA_SD_EXIO | RUN_LED_EXIO | LCD_RST_EXIO, IO_EXPANDER_OUTPUT));
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, PA_SD_EXIO | LCD_RST_EXIO, 0));
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, RUN_LED_EXIO, 1));
+    void InitializeTca9554(void) {
+        esp_err_t ret = esp_io_expander_new_i2c_tca9554(i2c_bus_, I2C_ADDRESS, &io_expander);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "TCA9554 create returned error");
+            ESP_ERROR_CHECK(ret);
+        }
+
+        // P2、P3 接音量键，P5、P6、P7 分别控制功放、运行灯和屏幕复位。
+        ret = esp_io_expander_set_dir(io_expander, KEY_1_EXIO | KEY_2_EXIO, IO_EXPANDER_INPUT);
+        ESP_ERROR_CHECK(ret);
+        ret = esp_io_expander_set_dir(io_expander, PA_SD_EXIO | RUN_LED_EXIO | LCD_RST_EXIO,
+                                      IO_EXPANDER_OUTPUT);
+        ESP_ERROR_CHECK(ret);
+        ret = esp_io_expander_set_level(io_expander, PA_SD_EXIO | LCD_RST_EXIO, 0);
+        ESP_ERROR_CHECK(ret);
+        ret = esp_io_expander_set_level(io_expander, RUN_LED_EXIO, 1);
+        ESP_ERROR_CHECK(ret);
+
         ESP_ERROR_CHECK(gpio_reset_pin(EX_INT_GPIO));
         ESP_ERROR_CHECK(gpio_set_direction(EX_INT_GPIO, GPIO_MODE_INPUT));
         ESP_ERROR_CHECK(gpio_set_pull_mode(EX_INT_GPIO, GPIO_PULLUP_ONLY));
-        ESP_ERROR_CHECK(
-            esp_io_expander_get_level(io_expander_, KEY_1_EXIO | KEY_2_EXIO, &key_levels_));
+        ret = esp_io_expander_get_level(io_expander, KEY_1_EXIO | KEY_2_EXIO, &key_levels_);
+        ESP_ERROR_CHECK(ret);
+
         vTaskDelay(pdMS_TO_TICKS(20));
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, LCD_RST_EXIO, 1));
+        ret = esp_io_expander_set_level(io_expander, LCD_RST_EXIO, 1);
+        ESP_ERROR_CHECK(ret);
         vTaskDelay(pdMS_TO_TICKS(120));
     }
 
     void InitializeSpi() {
+        ESP_LOGI(TAG, "Initialize QSPI bus");
+
         const spi_bus_config_t bus_config = TAIJIPI_ST77916_PANEL_BUS_QSPI_CONFIG(
-            QSPI_PIN_NUM_LCD_PCLK, 
-            QSPI_PIN_NUM_LCD_DATA0, 
-            QSPI_PIN_NUM_LCD_DATA1,
-            QSPI_PIN_NUM_LCD_DATA2, 
-            QSPI_PIN_NUM_LCD_DATA3, 
-            QSPI_LCD_H_RES * 80 * sizeof(uint16_t));
+            QSPI_PIN_NUM_LCD_PCLK, QSPI_PIN_NUM_LCD_DATA0, QSPI_PIN_NUM_LCD_DATA1,
+            QSPI_PIN_NUM_LCD_DATA2, QSPI_PIN_NUM_LCD_DATA3, QSPI_LCD_H_RES * 80 * sizeof(uint16_t));
         ESP_ERROR_CHECK(spi_bus_initialize(QSPI_LCD_HOST, &bus_config, SPI_DMA_CH_AUTO));
     }
 
-    void InitializeDisplay() {
+    void Initializest77916Display() {
         esp_lcd_panel_io_handle_t panel_io = nullptr;
+        esp_lcd_panel_handle_t panel = nullptr;
+
+        ESP_LOGI(TAG, "Install panel IO");
+
         esp_lcd_panel_io_spi_config_t io_config = {
             .cs_gpio_num = QSPI_PIN_NUM_LCD_CS,
             .dc_gpio_num = GPIO_NUM_NC,
             .spi_mode = 0,
             .pclk_hz = 40 * 1000 * 1000,
             .trans_queue_depth = 10,
+            .on_color_trans_done = NULL,
+            .user_ctx = NULL,
             .lcd_cmd_bits = 32,
             .lcd_param_bits = 8,
-            .flags = {.quad_mode = true},
+            .flags =
+                {
+                    .dc_low_on_data = 0,
+                    .octal_mode = 0,
+                    .quad_mode = 1,
+                    .sio_mode = 0,
+                    .lsb_first = 0,
+                    .cs_high_active = 0,
+                },
         };
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(QSPI_LCD_HOST, &io_config, &panel_io));
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)QSPI_LCD_HOST,
+                                                 &io_config, &panel_io));
 
-        st77916_vendor_config_t vendor_config = {};
-        vendor_config.init_cmds = kBajiPanelInit;
-        vendor_config.init_cmds_size = std::size(kBajiPanelInit);
-        vendor_config.flags.use_qspi_interface = 1;
+        ESP_LOGI(TAG, "Install ST77916 panel driver");
+
+        st77916_vendor_config_t vendor_config = {
+            .flags =
+                {
+                    .use_qspi_interface = 1,
+                },
+        };
+
+        vendor_config.init_cmds = vendor_specific_init_new;
+        vendor_config.init_cmds_size =
+            sizeof(vendor_specific_init_new) / sizeof(st77916_lcd_init_cmd_t);
 
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
         panel_config.bits_per_pixel = QSPI_LCD_BIT_PER_PIXEL;
         panel_config.reset_gpio_num = QSPI_PIN_NUM_LCD_RST;
         panel_config.vendor_config = &vendor_config;
-        esp_lcd_panel_handle_t panel = nullptr;
         ESP_ERROR_CHECK(esp_lcd_new_panel_st77916(panel_io, &panel_config, &panel));
-        // P7 already performed the hardware reset.
+
+        // P7 已完成硬件复位，2.1 英寸面板初始化表包含开屏指令。
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
         ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
         ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+
         display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                      DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
                                      DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
-    button_handle_t CreateKey(uint32_t pin) {
-        auto* driver = new KeyDriver{{}, this, pin};
-        driver->get_key_level = [](button_driver_t* base) -> uint8_t {
-            auto* key = static_cast<KeyDriver*>(base);
-            auto* board = key->board;
-            // Reading the input register clears INT for both active-low keys.
-            if (!gpio_get_level(EX_INT_GPIO)) {
-                uint32_t levels;
-                if (esp_io_expander_get_level(board->io_expander_, KEY_1_EXIO | KEY_2_EXIO,
-                                              &levels) == ESP_OK) {
-                    board->key_levels_ = levels;
-                }
+    void InitializeButtonsCustom() {
+        ESP_ERROR_CHECK(gpio_reset_pin(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(gpio_set_direction(BOOT_BUTTON_GPIO, GPIO_MODE_INPUT));
+        ESP_ERROR_CHECK(gpio_reset_pin(PWR_BUTTON_GPIO));
+        ESP_ERROR_CHECK(gpio_set_direction(PWR_BUTTON_GPIO, GPIO_MODE_INPUT));
+    }
+
+    uint8_t GetKeyLevel(uint32_t pin) {
+        // 读取输入寄存器会清除 INT，两个按键需共用同一次采样。
+        if (!gpio_get_level(EX_INT_GPIO)) {
+            uint32_t levels;
+            if (esp_io_expander_get_level(io_expander, KEY_1_EXIO | KEY_2_EXIO, &levels) ==
+                ESP_OK) {
+                key_levels_ = levels;
             }
-            return (board->key_levels_ & key->pin) == 0;
-        };
-        driver->del = [](button_driver_t* base) -> esp_err_t {
-            delete static_cast<KeyDriver*>(base);
-            return ESP_OK;
-        };
-        button_config_t config = {};
-        button_handle_t handle = nullptr;
-        ESP_ERROR_CHECK(iot_button_create(&config, driver, &handle));
-        return handle;
+        }
+        return (key_levels_ & pin) == 0;
     }
 
     void ChangeVolume(int delta) {
@@ -231,51 +263,104 @@ private:
     void InitializeModem() {
         // Q6/Q7 invert the active-low PWR_ON/OFF and RESET inputs.
         constexpr uint32_t pins = MOD_RST_EXIO | MOD_PWRON_EXIO;
-        ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander_, pins, IO_EXPANDER_OUTPUT));
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, pins, 0));
+        ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander, pins, IO_EXPANDER_OUTPUT));
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, pins, 0));
         if (GetNetworkType() == NetworkType::ML307) {
-            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, MOD_PWRON_EXIO, 1));
+            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 1));
             vTaskDelay(pdMS_TO_TICKS(1000));
-            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, MOD_PWRON_EXIO, 0));
+            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 0));
         }
     }
 
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            if (GetNetworkType() == NetworkType::WIFI &&
-                app.GetDeviceState() == kDeviceStateStarting) {
-                static_cast<WifiBoard&>(GetCurrentBoard()).EnterWifiConfigMode();
-                return;
-            }
-            app.ToggleChatState();
-        });
-        boot_button_.OnLongPress([this]() {
-            // SwitchNetworkType waits for the notification before rebooting.
-            xTaskCreate(
-                [](void* arg) {
-                    static_cast<BajiTouchLcdMl307*>(arg)->SwitchNetworkType();
-                    vTaskDelete(nullptr);
-                },
-                "net_switch", 4096, this, 2, nullptr);
-        });
-        power_button_.OnLongPress([this]() {
-            bool on = GetBacklight()->brightness() == 0;
-            if (on) {
-                GetBacklight()->RestoreBrightness();
-            } else {
-                GetBacklight()->SetBrightness(0);
-            }
-            gpio_set_level(PWR_Control_PIN, on);
-        });
-        static Button volume_up(CreateKey(KEY_1_EXIO));
-        static Button volume_down(CreateKey(KEY_2_EXIO));
-        volume_up.OnClick([this]() { ChangeVolume(10); });
-        volume_down.OnClick([this]() { ChangeVolume(-10); });
+        instance_ = this;
+        InitializeButtonsCustom();
+
+        // Boot Button
+        button_config_t boot_btn_config = {
+            .long_press_time = 2000,
+            .short_press_time = 0,
+        };
+        boot_btn_driver_.enable_power_save = false;
+        boot_btn_driver_.get_key_level = [](button_driver_t* button_driver) -> uint8_t {
+            return !gpio_get_level(BOOT_BUTTON_GPIO);
+        };
+        ESP_ERROR_CHECK(iot_button_create(&boot_btn_config, &boot_btn_driver_, &boot_btn));
+        iot_button_register_cb(
+            boot_btn, BUTTON_SINGLE_CLICK, nullptr,
+            [](void* button_handle, void* usr_data) {
+                auto self = static_cast<CustomBoard*>(usr_data);
+                auto& app = Application::GetInstance();
+                if (self->GetNetworkType() == NetworkType::WIFI &&
+                    app.GetDeviceState() == kDeviceStateStarting) {
+                    static_cast<WifiBoard&>(self->GetCurrentBoard()).EnterWifiConfigMode();
+                    return;
+                }
+                app.ToggleChatState();
+            },
+            this);
+
+        iot_button_register_cb(
+            boot_btn, BUTTON_LONG_PRESS_START, nullptr,
+            [](void* button_handle, void* usr_data) {
+                // 切网会等待提示显示后重启，避免阻塞按键扫描。
+                xTaskCreate(
+                    [](void* arg) {
+                        static_cast<CustomBoard*>(arg)->SwitchNetworkType();
+                        vTaskDelete(nullptr);
+                    },
+                    "net_switch", 4096, usr_data, 2, nullptr);
+            },
+            this);
+
+        // Power Button
+        button_config_t pwr_btn_config = {
+            .long_press_time = 5000,
+            .short_press_time = 0,
+        };
+        pwr_btn_driver_.enable_power_save = false;
+        pwr_btn_driver_.get_key_level = [](button_driver_t* button_driver) -> uint8_t {
+            return !gpio_get_level(PWR_BUTTON_GPIO);
+        };
+        ESP_ERROR_CHECK(iot_button_create(&pwr_btn_config, &pwr_btn_driver_, &pwr_btn));
+        iot_button_register_cb(
+            pwr_btn, BUTTON_LONG_PRESS_START, nullptr,
+            [](void* button_handle, void* usr_data) {
+                auto self = static_cast<CustomBoard*>(usr_data);
+                if (self->GetBacklight()->brightness() > 0) {
+                    self->GetBacklight()->SetBrightness(0);
+                    gpio_set_level(PWR_Control_PIN, false);
+                } else {
+                    self->GetBacklight()->RestoreBrightness();
+                    gpio_set_level(PWR_Control_PIN, true);
+                }
+            },
+            this);
+
+        // Volume Buttons
+        button_config_t vol_btn_config = {};
+        vol_up_btn_driver_.get_key_level = [](button_driver_t*) -> uint8_t {
+            return instance_->GetKeyLevel(KEY_1_EXIO);
+        };
+        vol_down_btn_driver_.get_key_level = [](button_driver_t*) -> uint8_t {
+            return instance_->GetKeyLevel(KEY_2_EXIO);
+        };
+        ESP_ERROR_CHECK(iot_button_create(&vol_btn_config, &vol_up_btn_driver_, &vol_up_btn));
+        ESP_ERROR_CHECK(iot_button_create(&vol_btn_config, &vol_down_btn_driver_, &vol_down_btn));
+        iot_button_register_cb(
+            vol_up_btn, BUTTON_SINGLE_CLICK, nullptr,
+            [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->ChangeVolume(10); },
+            this);
+        iot_button_register_cb(
+            vol_down_btn, BUTTON_SINGLE_CLICK, nullptr,
+            [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->ChangeVolume(-10); },
+            this);
     }
 
 public:
-    BajiTouchLcdMl307() : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
+    CustomBoard()
+        : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
+        // 初始化外设前先拉高电源保持引脚。
         ESP_ERROR_CHECK(gpio_reset_pin(PWR_Control_PIN));
         ESP_ERROR_CHECK(gpio_set_level(PWR_Control_PIN, 1));
         ESP_ERROR_CHECK(gpio_set_direction(PWR_Control_PIN, GPIO_MODE_OUTPUT));
@@ -283,22 +368,24 @@ public:
         InitializeTca9554();
         InitializeModem();
         InitializeSpi();
-        InitializeDisplay();
+        Initializest77916Display();
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
     }
 
-    AudioCodec* GetAudioCodec() override {
-        static BajiAudioCodec codec(i2c_bus_, io_expander_);
-        return &codec;
+    virtual AudioCodec* GetAudioCodec() override {
+        static BajiAudioCodec audio_codec(i2c_bus_, io_expander);
+        return &audio_codec;
     }
 
-    Display* GetDisplay() override { return display_; }
+    virtual Display* GetDisplay() override { return display_; }
 
-    Backlight* GetBacklight() override {
+    virtual Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
     }
 };
 
-DECLARE_BOARD(BajiTouchLcdMl307);
+DECLARE_BOARD(CustomBoard);
+
+CustomBoard* CustomBoard::instance_ = nullptr;
