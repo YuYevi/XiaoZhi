@@ -22,7 +22,7 @@ python scripts/build.py baji/baji-touch-lcd-2.1-wifi --name baji-touch-lcd-2.1-w
 | TCA9554 | P2、P3 接 KEY_1、KEY_2，低电平有效，单击音量加、减 10。P5 控制功放，P6 为运行灯，P7 复位屏幕。 |
 | LCD | 2.1 英寸，360 × 360，RGB565。QSPI 时钟 GPIO12，CS GPIO10，D0 至 D3 依次接 GPIO11、13、14、9。背光 PWM 用 GPIO15，TE 预留 GPIO8。 |
 | 触摸 | 仅保留引脚。复用 I²C，INT 为 GPIO17，复位与 LCD 共用 P7。不初始化触摸控制器。 |
-| 音频 | 按 ES8311（CE 拉高，7 位地址 0x19）和模拟麦克风装配。MCLK、BCLK、WS、DOUT、DIN 依次接 GPIO45、41、46、42、40。GPIO39 预留给数字麦克风。 |
+| 音频 | 按 ES8311（CE 接地，7 位地址 0x18）和模拟麦克风装配。MCLK、BCLK、WS、DOUT、DIN 依次接 GPIO45、41、46、42、40。GPIO39 预留给数字麦克风。 |
 
 ## 实机验收
 
