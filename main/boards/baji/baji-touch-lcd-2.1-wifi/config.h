@@ -2,9 +2,7 @@
 #define _BOARD_CONFIG_H_
 
 #include <driver/gpio.h>
-#include <driver/i2c_master.h>
 #include <driver/spi_master.h>
-#include <esp_io_expander_tca9554.h>
 
 /* ==================== 音频配置 ==================== */
 #define AUDIO_INPUT_SAMPLE_RATE  24000

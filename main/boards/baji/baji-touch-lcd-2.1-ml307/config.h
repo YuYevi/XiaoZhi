@@ -2,9 +2,7 @@
 #define _BOARD_CONFIG_H_
 
 #include <driver/gpio.h>
-#include <driver/i2c_master.h>
 #include <driver/spi_master.h>
-#include <esp_io_expander_tca9554.h>
 
 // 默认网络：1 = 4G（ML307），0 = Wi-Fi；NVS 已保存的网络选择优先。
 #define DEFAULT_NETWORK_TYPE 0

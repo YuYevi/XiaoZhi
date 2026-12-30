@@ -2,6 +2,7 @@
 
 #include "codecs/es8311_audio_codec.h"
 #include "display/lcd_display.h"
+#include "system_reset.h"
 
 #include "application.h"
 #include "assets/lang_config.h"
@@ -9,11 +10,14 @@
 #include "config.h"
 
 #include <esp_log.h>
+#include "i2c_device.h"
 
 #include <driver/i2c_master.h>
+#include <driver/ledc.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_st77916.h>
+#include <esp_timer.h>
 #include "esp_io_expander_tca9554.h"
 
 #include <algorithm>
