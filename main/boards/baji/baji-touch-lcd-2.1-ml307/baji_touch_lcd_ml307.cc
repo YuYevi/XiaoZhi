@@ -1,88 +1,92 @@
 #include "dual_network_board.h"
 
+#include "codecs/es8311_audio_codec.h"
+#include "display/lcd_display.h"
+
 #include "application.h"
 #include "assets/lang_config.h"
 #include "button.h"
-#include "codecs/es8311_audio_codec.h"
 #include "config.h"
-#include "display/lcd_display.h"
+
+#include <esp_log.h>
 
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_st77916.h>
-#include <esp_log.h>
-#include <algorithm>
 #include "esp_io_expander_tca9554.h"
+
+#include <algorithm>
+#include <cstdlib>
 
 #define TAG "baji_touch_lcd_2_1_ml307"
 
 // Baji 2.1-inch QSPI panel, 360 x 360, RGB565.
 static const st77916_lcd_init_cmd_t vendor_specific_init_new[] = {
-    {0xfe, (const uint8_t[]){0x00}, 0, 0},
-    {0xef, (const uint8_t[]){0x00}, 0, 0},
-    {0x80, (const uint8_t[]){0x19}, 1, 0},
-    {0x82, (const uint8_t[]){0x09}, 1, 0},
-    {0x83, (const uint8_t[]){0x03}, 1, 0},
-    {0x88, (const uint8_t[]){0x00}, 1, 0},
-    {0x89, (const uint8_t[]){0x38}, 1, 0},
-    {0x8A, (const uint8_t[]){0x40}, 1, 0},
-    {0x8B, (const uint8_t[]){0x0A}, 1, 0},
-    {0x8C, (const uint8_t[]){0x00}, 1, 0},
-    {0x81, (const uint8_t[]){0xFF}, 1, 0},
-    {0x84, (const uint8_t[]){0xFF}, 1, 0},
-    {0x85, (const uint8_t[]){0xFF}, 1, 0},
-    {0x86, (const uint8_t[]){0xFF}, 1, 0},
-    {0x87, (const uint8_t[]){0xFF}, 1, 0},
-    {0x8E, (const uint8_t[]){0xFF}, 1, 0},
-    {0x8F, (const uint8_t[]){0xFF}, 1, 0},
-    {0x98, (const uint8_t[]){0x3E}, 1, 0},
-    {0x99, (const uint8_t[]){0x3E}, 1, 0},
-    {0x7D, (const uint8_t[]){0x72}, 1, 0},
-    {0x70, (const uint8_t[]){0x02, 0x03, 0x03, 0x06, 0x03, 0x03, 0x09, 0x07, 0x09, 0x03}, 10, 0},
-    {0x90, (const uint8_t[]){0x06, 0x06, 0x01, 0x01}, 4, 0},
-    {0x93, (const uint8_t[]){0x02, 0xFF, 0x00}, 3, 0},
-    {0xCB, (const uint8_t[]){0x02}, 1, 0},
-    {0xFB, (const uint8_t[]){0x00, 0x00}, 2, 0},
-    {0xF6, (const uint8_t[]){0xC0}, 1, 0},
-    {0x6C, (const uint8_t[]){0x00, 0x00, 0x22, 0x00, 0xCC, 0x04, 0x58}, 7, 0},
-    {0xAA, (const uint8_t[]){0x0B, 0x00}, 2, 0},
-    {0xEC, (const uint8_t[]){0x07}, 1, 0},
-    {0xF9, (const uint8_t[]){0x40}, 1, 0},
-    {0xEB, (const uint8_t[]){0x01, 0x67}, 2, 0},
-    {0x74, (const uint8_t[]){0x01, 0x60, 0x00, 0x00, 0x00, 0x00}, 6, 0},
-    {0xB5, (const uint8_t[]){0x14, 0x14, 0x14}, 3, 0},
-    {0x6E, (const uint8_t[]){0x0B, 0x0B, 0x09, 0x09, 0x13, 0x13, 0x11, 0x11, 0x16, 0x15, 0x01,
-                             0x04, 0x00, 0x0D, 0x1D, 0x00, 0x00, 0x1D, 0x0D, 0x00, 0x04, 0x08,
-                             0x15, 0x16, 0x12, 0x12, 0x14, 0x14, 0x0A, 0x0A, 0x0C, 0x0C},
+    {0xfe, (uint8_t[]){0x00}, 0, 0},
+    {0xef, (uint8_t[]){0x00}, 0, 0},
+    {0x80, (uint8_t[]){0x19}, 1, 0},
+    {0x82, (uint8_t[]){0x09}, 1, 0},
+    {0x83, (uint8_t[]){0x03}, 1, 0},
+    {0x88, (uint8_t[]){0x00}, 1, 0},
+    {0x89, (uint8_t[]){0x38}, 1, 0},
+    {0x8A, (uint8_t[]){0x40}, 1, 0},
+    {0x8B, (uint8_t[]){0x0A}, 1, 0},
+    {0x8C, (uint8_t[]){0x00}, 1, 0},
+    {0x81, (uint8_t[]){0xFF}, 1, 0},
+    {0x84, (uint8_t[]){0xFF}, 1, 0},
+    {0x85, (uint8_t[]){0xFF}, 1, 0},
+    {0x86, (uint8_t[]){0xFF}, 1, 0},
+    {0x87, (uint8_t[]){0xFF}, 1, 0},
+    {0x8E, (uint8_t[]){0xFF}, 1, 0},
+    {0x8F, (uint8_t[]){0xFF}, 1, 0},
+    {0x98, (uint8_t[]){0x3E}, 1, 0},
+    {0x99, (uint8_t[]){0x3E}, 1, 0},
+    {0x7D, (uint8_t[]){0x72}, 1, 0},
+    {0x70, (uint8_t[]){0x02, 0x03, 0x03, 0x06, 0x03, 0x03, 0x09, 0x07, 0x09, 0x03}, 10, 0},
+    {0x90, (uint8_t[]){0x06, 0x06, 0x01, 0x01}, 4, 0},
+    {0x93, (uint8_t[]){0x02, 0xFF, 0x00}, 3, 0},
+    {0xCB, (uint8_t[]){0x02}, 1, 0},
+    {0xFB, (uint8_t[]){0x00, 0x00}, 2, 0},
+    {0xF6, (uint8_t[]){0xC0}, 1, 0},
+    {0x6C, (uint8_t[]){0x00, 0x00, 0x22, 0x00, 0xCC, 0x04, 0x58}, 7, 0},
+    {0xAA, (uint8_t[]){0x0B, 0x00}, 2, 0},
+    {0xEC, (uint8_t[]){0x07}, 1, 0},
+    {0xF9, (uint8_t[]){0x40}, 1, 0},
+    {0xEB, (uint8_t[]){0x01, 0x67}, 2, 0},
+    {0x74, (uint8_t[]){0x01, 0x60, 0x00, 0x00, 0x00, 0x00}, 6, 0},
+    {0xB5, (uint8_t[]){0x14, 0x14, 0x14}, 3, 0},
+    {0x6E, (uint8_t[]){0x0B, 0x0B, 0x09, 0x09, 0x13, 0x13, 0x11, 0x11, 0x16, 0x15, 0x01,
+                       0x04, 0x00, 0x0D, 0x1D, 0x00, 0x00, 0x1D, 0x0D, 0x00, 0x04, 0x08,
+                       0x15, 0x16, 0x12, 0x12, 0x14, 0x14, 0x0A, 0x0A, 0x0C, 0x0C},
      32, 0},
-    {0x60, (const uint8_t[]){0x38, 0x1C, 0x13, 0x56}, 4, 0},
-    {0x61, (const uint8_t[]){0xF8, 0x0A, 0x13, 0x56}, 4, 0},
-    {0x62, (const uint8_t[]){0xF8, 0x0B, 0x13, 0x56}, 4, 0},
-    {0x63, (const uint8_t[]){0x38, 0x1C, 0x13, 0x56}, 4, 0},
-    {0x64, (const uint8_t[]){0x38, 0x20, 0x72, 0xF8, 0x13, 0x56}, 6, 0},
-    {0x65, (const uint8_t[]){0x78, 0x1A, 0x70, 0x0B, 0x56, 0x13}, 6, 0},
-    {0x66, (const uint8_t[]){0x38, 0x24, 0x72, 0xFC, 0x13, 0x56}, 6, 0},
-    {0x68, (const uint8_t[]){0xB3, 0x08, 0x0E, 0x08, 0x0E, 0x0A, 0x0A}, 7, 0},
-    {0x69, (const uint8_t[]){0xB3, 0x08, 0x0E, 0x08, 0x0E, 0x0A, 0x0A}, 7, 0},
-    {0x6A, (const uint8_t[]){0x00, 0x00}, 2, 0},
-    {0x3A, (const uint8_t[]){0x55}, 1, 0},
-    {0x36, (const uint8_t[]){0x00}, 1, 0},
-    {0x7C, (const uint8_t[]){0xB6, 0x29}, 2, 0},
-    {0xAC, (const uint8_t[]){0x40}, 1, 0},
-    {0xC3, (const uint8_t[]){0x1A}, 1, 0},
-    {0xC4, (const uint8_t[]){0x24}, 1, 0},
-    {0xC9, (const uint8_t[]){0x2F}, 1, 0},
-    {0xF0, (const uint8_t[]){0x11, 0x17, 0x08, 0x06, 0x05, 0x38}, 6, 0},
-    {0xF1, (const uint8_t[]){0x4D, 0x72, 0x72, 0x2D, 0x34, 0x8F}, 6, 0},
-    {0xF2, (const uint8_t[]){0x11, 0x17, 0x08, 0x06, 0x05, 0x38}, 6, 0},
-    {0xF3, (const uint8_t[]){0x4D, 0x72, 0x72, 0x2D, 0x34, 0x8F}, 6, 0},
-    {0xB4, (const uint8_t[]){0x0A}, 1, 0},
-    {0x35, (const uint8_t[]){0x00}, 1, 0},
-    {0xFE, (const uint8_t[]){0x00}, 0, 0},
-    {0xEE, (const uint8_t[]){0x00}, 0, 0},
-    {0x11, (const uint8_t[]){0x00}, 0, 20},
-    {0x29, (const uint8_t[]){0x00}, 0, 20},
+    {0x60, (uint8_t[]){0x38, 0x1C, 0x13, 0x56}, 4, 0},
+    {0x61, (uint8_t[]){0xF8, 0x0A, 0x13, 0x56}, 4, 0},
+    {0x62, (uint8_t[]){0xF8, 0x0B, 0x13, 0x56}, 4, 0},
+    {0x63, (uint8_t[]){0x38, 0x1C, 0x13, 0x56}, 4, 0},
+    {0x64, (uint8_t[]){0x38, 0x20, 0x72, 0xF8, 0x13, 0x56}, 6, 0},
+    {0x65, (uint8_t[]){0x78, 0x1A, 0x70, 0x0B, 0x56, 0x13}, 6, 0},
+    {0x66, (uint8_t[]){0x38, 0x24, 0x72, 0xFC, 0x13, 0x56}, 6, 0},
+    {0x68, (uint8_t[]){0xB3, 0x08, 0x0E, 0x08, 0x0E, 0x0A, 0x0A}, 7, 0},
+    {0x69, (uint8_t[]){0xB3, 0x08, 0x0E, 0x08, 0x0E, 0x0A, 0x0A}, 7, 0},
+    {0x6A, (uint8_t[]){0x00, 0x00}, 2, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x36, (uint8_t[]){0x00}, 1, 0},
+    {0x7C, (uint8_t[]){0xB6, 0x29}, 2, 0},
+    {0xAC, (uint8_t[]){0x40}, 1, 0},
+    {0xC3, (uint8_t[]){0x1A}, 1, 0},
+    {0xC4, (uint8_t[]){0x24}, 1, 0},
+    {0xC9, (uint8_t[]){0x2F}, 1, 0},
+    {0xF0, (uint8_t[]){0x11, 0x17, 0x08, 0x06, 0x05, 0x38}, 6, 0},
+    {0xF1, (uint8_t[]){0x4D, 0x72, 0x72, 0x2D, 0x34, 0x8F}, 6, 0},
+    {0xF2, (uint8_t[]){0x11, 0x17, 0x08, 0x06, 0x05, 0x38}, 6, 0},
+    {0xF3, (uint8_t[]){0x4D, 0x72, 0x72, 0x2D, 0x34, 0x8F}, 6, 0},
+    {0xB4, (uint8_t[]){0x0A}, 1, 0},
+    {0x35, (uint8_t[]){0x00}, 1, 0},
+    {0xFE, (uint8_t[]){0x00}, 0, 0},
+    {0xEE, (uint8_t[]){0x00}, 0, 0},
+    {0x11, (uint8_t[]){0x00}, 0, 20},
+    {0x29, (uint8_t[]){0x00}, 0, 20},
 };
 
 class BajiAudioCodec : public Es8311AudioCodec {
@@ -114,8 +118,8 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     LcdDisplay* display_;
     button_handle_t boot_btn, pwr_btn;
-    button_driver_t boot_btn_driver_ = {};
-    button_driver_t pwr_btn_driver_ = {};
+    button_driver_t* boot_btn_driver_ = nullptr;
+    button_driver_t* pwr_btn_driver_ = nullptr;
     button_handle_t vol_up_btn, vol_down_btn;
     button_driver_t vol_up_btn_driver_ = {};
     button_driver_t vol_down_btn_driver_ = {};
@@ -167,9 +171,15 @@ private:
     void InitializeSpi() {
         ESP_LOGI(TAG, "Initialize QSPI bus");
 
+        // clang-format off
         const spi_bus_config_t bus_config = TAIJIPI_ST77916_PANEL_BUS_QSPI_CONFIG(
-            QSPI_PIN_NUM_LCD_PCLK, QSPI_PIN_NUM_LCD_DATA0, QSPI_PIN_NUM_LCD_DATA1,
-            QSPI_PIN_NUM_LCD_DATA2, QSPI_PIN_NUM_LCD_DATA3, QSPI_LCD_H_RES * 80 * sizeof(uint16_t));
+            QSPI_PIN_NUM_LCD_PCLK,
+            QSPI_PIN_NUM_LCD_DATA0,
+            QSPI_PIN_NUM_LCD_DATA1,
+            QSPI_PIN_NUM_LCD_DATA2,
+            QSPI_PIN_NUM_LCD_DATA3,
+            QSPI_LCD_H_RES * 80 * sizeof(uint16_t));
+        // clang-format on
         ESP_ERROR_CHECK(spi_bus_initialize(QSPI_LCD_HOST, &bus_config, SPI_DMA_CH_AUTO));
     }
 
@@ -222,8 +232,9 @@ private:
         panel_config.vendor_config = &vendor_config;
         ESP_ERROR_CHECK(esp_lcd_new_panel_st77916(panel_io, &panel_config, &panel));
 
-        // P7 已完成硬件复位，2.1 英寸面板初始化表包含开屏指令。
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
         ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
         ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
 
@@ -281,11 +292,17 @@ private:
             .long_press_time = 2000,
             .short_press_time = 0,
         };
-        boot_btn_driver_.enable_power_save = false;
-        boot_btn_driver_.get_key_level = [](button_driver_t* button_driver) -> uint8_t {
+        boot_btn_driver_ = (button_driver_t*)calloc(1, sizeof(button_driver_t));
+        ESP_ERROR_CHECK(boot_btn_driver_ ? ESP_OK : ESP_ERR_NO_MEM);
+        boot_btn_driver_->enable_power_save = false;
+        boot_btn_driver_->del = [](button_driver_t* driver) -> esp_err_t {
+            free(driver);
+            return ESP_OK;
+        };
+        boot_btn_driver_->get_key_level = [](button_driver_t* button_driver) -> uint8_t {
             return !gpio_get_level(BOOT_BUTTON_GPIO);
         };
-        ESP_ERROR_CHECK(iot_button_create(&boot_btn_config, &boot_btn_driver_, &boot_btn));
+        ESP_ERROR_CHECK(iot_button_create(&boot_btn_config, boot_btn_driver_, &boot_btn));
         iot_button_register_cb(
             boot_btn, BUTTON_SINGLE_CLICK, nullptr,
             [](void* button_handle, void* usr_data) {
@@ -318,11 +335,14 @@ private:
             .long_press_time = 5000,
             .short_press_time = 0,
         };
-        pwr_btn_driver_.enable_power_save = false;
-        pwr_btn_driver_.get_key_level = [](button_driver_t* button_driver) -> uint8_t {
+        pwr_btn_driver_ = (button_driver_t*)calloc(1, sizeof(button_driver_t));
+        ESP_ERROR_CHECK(pwr_btn_driver_ ? ESP_OK : ESP_ERR_NO_MEM);
+        pwr_btn_driver_->enable_power_save = false;
+        pwr_btn_driver_->del = boot_btn_driver_->del;
+        pwr_btn_driver_->get_key_level = [](button_driver_t* button_driver) -> uint8_t {
             return !gpio_get_level(PWR_BUTTON_GPIO);
         };
-        ESP_ERROR_CHECK(iot_button_create(&pwr_btn_config, &pwr_btn_driver_, &pwr_btn));
+        ESP_ERROR_CHECK(iot_button_create(&pwr_btn_config, pwr_btn_driver_, &pwr_btn));
         iot_button_register_cb(
             pwr_btn, BUTTON_LONG_PRESS_START, nullptr,
             [](void* button_handle, void* usr_data) {
@@ -339,6 +359,9 @@ private:
 
         // Volume Buttons
         button_config_t vol_btn_config = {};
+        // 音量键驱动是板卡成员，删除按键时无需释放。
+        vol_up_btn_driver_.del = [](button_driver_t*) -> esp_err_t { return ESP_OK; };
+        vol_down_btn_driver_.del = vol_up_btn_driver_.del;
         vol_up_btn_driver_.get_key_level = [](button_driver_t*) -> uint8_t {
             return instance_->GetKeyLevel(KEY_1_EXIO);
         };
