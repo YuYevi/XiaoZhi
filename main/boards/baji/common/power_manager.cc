@@ -45,9 +45,10 @@ void SetPowerHold(gpio_num_t power_control_gpio, bool enabled) {
 }
 
 void BootPowerOnGate(gpio_num_t power_key_gpio, gpio_num_t power_control_gpio) {
-    const auto wakeup_cause = esp_sleep_get_wakeup_cause();
-    const bool woke_from_power_key = wakeup_cause == ESP_SLEEP_WAKEUP_EXT0 ||
-                                     wakeup_cause == ESP_SLEEP_WAKEUP_EXT1;
+    const uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
+    const bool woke_from_power_key =
+        (wakeup_causes & (1U << ESP_SLEEP_WAKEUP_EXT0)) != 0 ||
+        (wakeup_causes & (1U << ESP_SLEEP_WAKEUP_EXT1)) != 0;
     if (!woke_from_power_key && !power_off_requested) {
         return;
     }
