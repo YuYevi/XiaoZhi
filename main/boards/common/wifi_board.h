@@ -1,15 +1,18 @@
 #ifndef WIFI_BOARD_H
 #define WIFI_BOARD_H
 
-#include "board.h"
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
-#include <esp_timer.h>
+#include <atomic>
+#include "board.h"
 
 class WifiBoard : public Board {
 protected:
+    // 有些板卡不经过 StartNetwork() 就直接进入配网。
+    std::atomic<bool> network_active_{true};
     esp_timer_handle_t connect_timer_ = nullptr;
-    bool in_config_mode_ = false;
+    std::atomic<bool> in_config_mode_{false};
     NetworkEventCallback network_event_callback_ = nullptr;
 
     virtual std::string GetBoardJson() override;
@@ -47,7 +50,9 @@ public:
      * This function returns immediately. Network events are notified through the callback set by SetNetworkEventCallback().
      */
     virtual void StartNetwork() override;
-    
+    void SuspendNetworkEvents() { network_active_ = false; }
+    void StopNetwork();
+
     virtual NetworkInterface* GetNetwork() override;
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) override;
     virtual const char* GetNetworkStateIcon() override;

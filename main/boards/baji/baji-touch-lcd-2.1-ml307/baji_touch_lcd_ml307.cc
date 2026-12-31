@@ -134,12 +134,8 @@ private:
     button_driver_t vol_down_btn_driver_ = {};
     uint32_t key_levels_ = KEY_1_EXIO | KEY_2_EXIO;
     static CustomBoard* instance_;
-    bool pending_network_switch_ = false;
-    esp_timer_handle_t network_switch_timer_ = nullptr;
-
-    static void NetworkSwitchConfirmTimeout(void* arg) {
-        static_cast<CustomBoard*>(arg)->pending_network_switch_ = false;
-    }
+    int64_t network_switch_deadline_ = 0;
+    bool modem_powered_ = false;
 
     void Shutdown() {
         BajiPower::Shutdown(PWR_BUTTON_GPIO, PWR_Control_PIN, [this]() {
@@ -312,42 +308,31 @@ private:
     }
 
     void RequestNetworkSwitch() {
-        pending_network_switch_ = true;
-        if (network_switch_timer_ == nullptr) {
-            const esp_timer_create_args_t timer_args = {
-                .callback = NetworkSwitchConfirmTimeout,
-                .arg = this,
-                .dispatch_method = ESP_TIMER_TASK,
-                .name = "network_switch_confirm",
-                .skip_unhandled_events = true,
-            };
-            ESP_ERROR_CHECK(esp_timer_create(&timer_args, &network_switch_timer_));
-        }
-        esp_timer_stop(network_switch_timer_);
-        ESP_ERROR_CHECK(esp_timer_start_once(network_switch_timer_, 5 * 1000000ULL));
-        display_->ShowNotification(
-            GetNetworkType() == NetworkType::WIFI ? "切换4G？短按音量+确认" : "切换WiFi？短按音量+确认",
-            2000);
+        network_switch_deadline_ = esp_timer_get_time() + 5 * 1000000LL;
+        display_->ShowNotification(GetNetworkType() == NetworkType::WIFI
+                                       ? "切换4G？短按音量+确认"
+                                       : "切换WiFi？短按音量+确认",
+                                   5000);
     }
 
     void ConfirmNetworkSwitch() {
-        if (!pending_network_switch_) {
+        network_switch_deadline_ = 0;
+        Application::GetInstance().Schedule([this]() {
+            if (!SwitchNetworkInPlace([this]() { PowerOnModem(); })) {
+                display_->ShowNotification("网络忙，请稍后重试", 2000);
+            }
+        });
+    }
+
+    void PowerOnModem() {
+        // 模组与 AT 接口在两次选择之间保持活跃，再次脉冲 PWR_ON/OFF 会把运行中的模组关掉。
+        if (modem_powered_) {
             return;
         }
-        pending_network_switch_ = false;
-        if (network_switch_timer_ != nullptr) {
-            esp_timer_stop(network_switch_timer_);
-        }
-        display_->ShowNotification(GetNetworkType() == NetworkType::WIFI
-                                       ? Lang::Strings::SWITCH_TO_4G_NETWORK
-                                       : Lang::Strings::SWITCH_TO_WIFI_NETWORK,
-                                   2000);
-        xTaskCreate(
-            [](void* arg) {
-                static_cast<CustomBoard*>(arg)->SwitchNetworkType();
-                vTaskDelete(nullptr);
-            },
-            "net_switch", 4096, this, 2, nullptr);
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 1));
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 0));
+        modem_powered_ = true;
     }
 
     void InitializeModem() {
@@ -356,9 +341,7 @@ private:
         ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander, pins, IO_EXPANDER_OUTPUT));
         ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, pins, 0));
         if (GetNetworkType() == NetworkType::ML307) {
-            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 1));
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, MOD_PWRON_EXIO, 0));
+            PowerOnModem();
         }
     }
 
@@ -387,25 +370,16 @@ private:
             [](void* button_handle, void* usr_data) {
                 auto self = static_cast<CustomBoard*>(usr_data);
                 auto& app = Application::GetInstance();
-                if (self->GetNetworkType() == NetworkType::WIFI &&
-                    app.GetDeviceState() == kDeviceStateStarting) {
-                    static_cast<WifiBoard&>(self->GetCurrentBoard()).EnterWifiConfigMode();
+                if (self->IsSwitchingNetwork()) {
+                    return;
+                }
+                if (app.GetDeviceState() == kDeviceStateStarting) {
+                    if (auto* wifi = self->GetActiveWifiBoard()) {
+                        wifi->EnterWifiConfigMode();
+                    }
                     return;
                 }
                 app.ToggleChatState();
-            },
-            this);
-
-        iot_button_register_cb(
-            boot_btn, BUTTON_LONG_PRESS_START, nullptr,
-            [](void* button_handle, void* usr_data) {
-                // 切网会等待提示显示后重启，避免阻塞按键扫描。
-                xTaskCreate(
-                    [](void* arg) {
-                        static_cast<CustomBoard*>(arg)->SwitchNetworkType();
-                        vTaskDelete(nullptr);
-                    },
-                    "net_switch", 4096, usr_data, 2, nullptr);
             },
             this);
 
@@ -457,7 +431,7 @@ private:
             vol_up_btn, BUTTON_SINGLE_CLICK, nullptr,
             [](void*, void* usr_data) {
                 auto self = static_cast<CustomBoard*>(usr_data);
-                if (self->pending_network_switch_) {
+                if (esp_timer_get_time() < self->network_switch_deadline_) {
                     self->ConfirmNetworkSwitch();
                 } else {
                     self->ChangeVolume(10);

@@ -6,12 +6,13 @@
 #include <freertos/task.h>
 #include <esp_timer.h>
 
-#include <string>
-#include <mutex>
-#include <deque>
-#include <memory>
-#include <functional>
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "protocol.h"
@@ -128,6 +129,10 @@ public:
      */
     void ResetProtocol();
 
+    // 仅限主任务调用。先让旧传输退役，再由 worker 任务启动替代链路。
+    // 激活/升级忙碌或启动失败时返回 false。
+    bool SwitchNetwork(std::function<void()> start_network);
+
 private:
     Application();
     ~Application();
@@ -152,6 +157,9 @@ private:
 
     bool has_server_time_ = false;
     bool startup_completed_ = false;
+    bool reconnect_after_switch_ = false;
+    bool use_websocket_ = false;
+    std::atomic<uint32_t> protocol_generation_{0};
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;

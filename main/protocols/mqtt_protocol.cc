@@ -43,12 +43,7 @@ MqttProtocol::~MqttProtocol() {
     ESP_LOGI(TAG, "MqttProtocol deinit");
 
     // Mark as dead first to prevent any pending scheduled tasks from executing
-    *alive_ = false;
-
-    if (reconnect_timer_ != nullptr) {
-        esp_timer_stop(reconnect_timer_);
-        esp_timer_delete(reconnect_timer_);
-    }
+    CancelPendingTasks();
 
     std::shared_ptr<Udp> udp;
     {
@@ -63,7 +58,16 @@ MqttProtocol::~MqttProtocol() {
         }
     }
     udp.reset();
+    // 蜂窝客户端的 broker 会话保留在模组内，C++ 封装释放后依然存活。
+    // 在另一条链路复用该 ID 之前，必须先断开会话。
+    if (mqtt_) {
+        mqtt_->Disconnect();
+    }
     mqtt_.reset();
+    if (reconnect_timer_ != nullptr) {
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_delete(reconnect_timer_);
+    }
 
     {
         std::lock_guard<std::mutex> lock(crypto_mutex_);
@@ -107,6 +111,9 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     mqtt_->SetKeepAlive(keepalive_interval);
 
     mqtt_->OnDisconnected([this]() {
+        if (!*alive_) {
+            return;
+        }
         if (on_disconnected_ != nullptr) {
             on_disconnected_();
         }

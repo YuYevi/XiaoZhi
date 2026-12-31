@@ -64,16 +64,26 @@ void Ml307Board::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     }
 }
 
-void Ml307Board::NetworkTask() {
-    // Notify modem detection started
-    OnNetworkEvent(NetworkEvent::ModemDetecting);
+// 若路由在注册完成前被取消选择，返回 false。
+bool Ml307Board::NetworkTask() {
+    if (!modem_) {
+        OnNetworkEvent(NetworkEvent::ModemDetecting);
+    }
 
     // Try to detect modem with retry limit
     int detect_retries = 0;
-    while (detect_retries < MODEM_DETECT_MAX_RETRIES) {
-        auto detected = AtModem::Detect(tx_pin_, rx_pin_, dtr_pin_, 921600);
+    while (!modem_ && detect_retries < MODEM_DETECT_MAX_RETRIES) {
+        if (!network_active_) {
+            return false;
+        }
+        auto detected = AtModem::Detect(tx_pin_, rx_pin_, dtr_pin_, 921600, 5000);
         if (detected) {
             modem_ = std::move(*detected);
+            // 此回调运行在 AT 接收任务上，不要从这里发送命令。
+            modem_->OnNetworkStateChanged([this](bool ready) {
+                registered_ = ready;
+                OnNetworkEvent(ready ? NetworkEvent::Connected : NetworkEvent::Disconnected);
+            });
             break;
         }
         detect_retries++;
@@ -83,21 +93,8 @@ void Ml307Board::NetworkTask() {
     if (modem_ == nullptr) {
         ESP_LOGE(TAG, "Failed to detect modem after %d retries", MODEM_DETECT_MAX_RETRIES);
         OnNetworkEvent(NetworkEvent::ModemErrorInitFailed);
-        return;
+        return true;
     }
-
-    ESP_LOGI(TAG, "Modem detected successfully");
-    // modem_->GetAtUart()->SetDebug(true);
-
-    // Set up network state change callback
-    // Note: Don't call GetCarrierName() here as it sends AT command and will block ReceiveTask
-    modem_->OnNetworkStateChanged([this](bool network_ready) {
-        if (network_ready) {
-            OnNetworkEvent(NetworkEvent::Connected);
-        } else {
-            OnNetworkEvent(NetworkEvent::Disconnected);
-        }
-    });
 
     // Notify network registration started
     OnNetworkEvent(NetworkEvent::Connecting);
@@ -105,8 +102,14 @@ void Ml307Board::NetworkTask() {
     // Wait for network ready with retry limit
     int reg_retries = 0;
     while (reg_retries < NETWORK_REG_MAX_RETRIES) {
-        auto result = modem_->WaitForNetworkReady();
+        if (!network_active_) {
+            return false;
+        }
+        auto result = modem_->WaitForNetworkReady(30000);
         if (result == NetworkStatus::Ready) {
+            if (!registered_.exchange(true)) {
+                OnNetworkEvent(NetworkEvent::Connected);
+            }
             break;
         } else if (result == NetworkStatus::ErrorInsertPin) {
             OnNetworkEvent(NetworkEvent::ModemErrorNoSim);
@@ -116,12 +119,17 @@ void Ml307Board::NetworkTask() {
             OnNetworkEvent(NetworkEvent::ModemErrorTimeout);
         }
         reg_retries++;
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        for (int i = 0; i < 10 && network_active_ && !registered_; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+        if (registered_) {
+            break;
+        }
     }
 
     if (!modem_->network_ready()) {
         ESP_LOGE(TAG, "Failed to register network after %d retries", NETWORK_REG_MAX_RETRIES);
-        return;
+        return true;
     }
 
     // Print the ML307 modem information
@@ -131,15 +139,38 @@ void Ml307Board::NetworkTask() {
     ESP_LOGI(TAG, "ML307 Revision: %s", module_revision.c_str());
     ESP_LOGI(TAG, "ML307 IMEI: %s", imei.c_str());
     ESP_LOGI(TAG, "ML307 ICCID: %s", iccid.c_str());
+    return true;
 }
 
 void Ml307Board::StartNetwork() {
-    // Create network initialization task and return immediately
-    xTaskCreate([](void* arg) {
-        Ml307Board* board = static_cast<Ml307Board*>(arg);
-        board->NetworkTask();
-        vTaskDelete(NULL);
-    }, "ml307_net", 4096, this, 5, NULL);
+    network_active_ = true;
+    StartNetworkTask();
+}
+
+void Ml307Board::StartNetworkTask() {
+    // 重新选择已注册的模组时，不会再产生新的 CEREG 变化事件。
+    if (registered_) {
+        OnNetworkEvent(NetworkEvent::Connected);
+        return;
+    }
+    if (network_task_running_.exchange(true)) {
+        return;
+    }
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* board = static_cast<Ml307Board*>(arg);
+                const bool completed = board->NetworkTask();
+                board->network_task_running_ = false;
+                // 旧任务取消期间，网络可能已被重新选中（竞态）。
+                if (!completed && board->network_active_) {
+                    board->StartNetworkTask();
+                }
+                vTaskDelete(nullptr);
+            },
+            "ml307_net", 4096, this, 5, nullptr) != pdPASS) {
+        network_task_running_ = false;
+        OnNetworkEvent(NetworkEvent::ModemErrorInitFailed);
+    }
 }
 
 NetworkInterface* Ml307Board::GetNetwork() {
@@ -147,7 +178,7 @@ NetworkInterface* Ml307Board::GetNetwork() {
 }
 
 const char* Ml307Board::GetNetworkStateIcon() {
-    if (modem_ == nullptr || !modem_->network_ready()) {
+    if (!registered_) {
         return MATERIAL_SYMBOLS_ANDROID_CELL_4_BAR_OFF;
     }
     int csq = modem_->GetCsq();
@@ -171,7 +202,11 @@ std::string Ml307Board::GetBoardJson() {
     // Set the board type for OTA
     std::string board_json = std::string("{\"type\":\"" BOARD_TYPE "\",");
     board_json += "\"name\":\"" BOARD_NAME "\",";
-    board_json += "\"manufacturer\":\"" BOARD_MANUFACTURER "\",";
+    board_json += "\"manufacturer\":\"" BOARD_MANUFACTURER "\"";
+    if (!registered_) {
+        return board_json + "}";
+    }
+    board_json += ",";
     board_json += "\"revision\":\"" + modem_->GetModuleRevision() + "\",";
     board_json += "\"carrier\":\"" + modem_->GetCarrierName() + "\",";
     board_json += "\"csq\":\"" + std::to_string(modem_->GetCsq()) + "\",";
@@ -250,8 +285,9 @@ std::string Ml307Board::GetDeviceStatusJson() {
     // Network
     auto network = cJSON_CreateObject();
     cJSON_AddStringToObject(network, "type", "cellular");
-    cJSON_AddStringToObject(network, "carrier", modem_->GetCarrierName().c_str());
-    int csq = modem_->GetCsq();
+    const bool ready = registered_;
+    cJSON_AddStringToObject(network, "carrier", ready ? modem_->GetCarrierName().c_str() : "");
+    int csq = ready ? modem_->GetCsq() : -1;
     if (csq == -1) {
         cJSON_AddStringToObject(network, "signal", "unknown");
     } else if (csq >= 0 && csq <= 14) {

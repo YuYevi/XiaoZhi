@@ -50,6 +50,7 @@ std::string WifiBoard::GetBoardType() {
 }
 
 void WifiBoard::StartNetwork() {
+    network_active_ = true;
     auto& wifi_manager = WifiManager::GetInstance();
 
     // Initialize WiFi manager
@@ -67,7 +68,9 @@ void WifiBoard::StartNetwork() {
         snprintf(hostname, sizeof(hostname), "%s-%02X%02X", config.ssid_prefix.c_str(), mac[4], mac[5]);
         config.station_hostname = hostname;
     }
-    wifi_manager.Initialize(config);
+    if (!wifi_manager.IsInitialized()) {
+        wifi_manager.Initialize(config);
+    }
 
     // Set unified event callback - forward to NetworkEvent with SSID data
     wifi_manager.SetEventCallback([this](WifiEvent event, const std::string& data) {
@@ -97,7 +100,24 @@ void WifiBoard::StartNetwork() {
     TryWifiConnect();
 }
 
+void WifiBoard::StopNetwork() {
+    SuspendNetworkEvents();
+    esp_timer_stop(connect_timer_);
+    auto& wifi = WifiManager::GetInstance();
+    // StopConfigAp 会发出 ConfigModeExit 事件，常规处理会随之重启 station。
+    wifi.SetEventCallback(nullptr);
+    wifi.StopConfigAp();
+    wifi.StopStation();
+#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    Blufi::GetInstance().deinit();
+#endif
+    in_config_mode_ = false;
+}
+
 void WifiBoard::TryWifiConnect() {
+    if (!network_active_) {
+        return;
+    }
     auto& ssid_manager = SsidManager::GetInstance();
     bool have_ssid = !ssid_manager.GetSsidList().empty();
 
@@ -106,6 +126,10 @@ void WifiBoard::TryWifiConnect() {
         ESP_LOGI(TAG, "Starting WiFi connection attempt");
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
         WifiManager::GetInstance().StartStation();
+        if (!network_active_) {
+            esp_timer_stop(connect_timer_);
+            WifiManager::GetInstance().StopStation();
+        }
     } else {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
@@ -115,6 +139,9 @@ void WifiBoard::TryWifiConnect() {
 }
 
 void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
+    if (!network_active_) {
+        return;
+    }
     switch (event) {
         case NetworkEvent::Connected:
             // Stop timeout timer
@@ -161,6 +188,9 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+    if (!board->network_active_) {
+        return;
+    }
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
     WifiManager::GetInstance().StopStation();
@@ -168,16 +198,29 @@ void WifiBoard::OnWifiConnectTimeout(void* arg) {
 }
 
 void WifiBoard::StartWifiConfigMode() {
+    if (!network_active_) {
+        return;
+    }
     in_config_mode_ = true;
-    // Transition to wifi configuring state
-    Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
+    Application::GetInstance().Schedule([this]() {
+        if (network_active_ && in_config_mode_) {
+            Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
+        }
+    });
 #ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
     auto& wifi_manager = WifiManager::GetInstance();
 
     wifi_manager.StartConfigAp();
+    if (!network_active_) {
+        wifi_manager.StopConfigAp();
+        return;
+    }
 
     // Show config prompt after a short delay
-    Application::GetInstance().Schedule([&wifi_manager]() {
+    Application::GetInstance().Schedule([this, &wifi_manager]() {
+        if (!network_active_ || !wifi_manager.IsConfigMode()) {
+            return;
+        }
         std::string hint = Lang::Strings::CONNECT_TO_HOTSPOT;
         hint += wifi_manager.GetApSsid();
         hint += Lang::Strings::ACCESS_VIA_BROWSER;
@@ -193,6 +236,9 @@ void WifiBoard::StartWifiConfigMode() {
 }
 
 void WifiBoard::EnterWifiConfigMode() {
+    if (!network_active_) {
+        return;
+    }
     ESP_LOGI(TAG, "EnterWifiConfigMode called");
     GetDisplay()->ShowNotification(Lang::Strings::ENTERING_WIFI_CONFIG_MODE);
 

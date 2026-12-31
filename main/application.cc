@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #define TAG "Application"
 
@@ -320,20 +321,22 @@ void Application::HandleNetworkConnectedEvent() {
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
         // Network is ready, start activation
-        SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
             ESP_LOGW(TAG, "Activation task already running");
             return;
         }
 
-        xTaskCreate(
-            [](void* arg) {
-                Application* app = static_cast<Application*>(arg);
-                app->ActivationTask();
-                app->activation_task_handle_ = nullptr;
-                vTaskDelete(NULL);
-            },
-            "activation", 4096 * 2, this, 2, &activation_task_handle_);
+        SetDeviceState(kDeviceStateActivating);
+        if (xTaskCreate(
+                [](void* arg) {
+                    static_cast<Application*>(arg)->ActivationTask();
+                    vTaskDelete(nullptr);
+                },
+                "activation", 4096 * 2, this, 2, &activation_task_handle_) != pdPASS) {
+            activation_task_handle_ = nullptr;
+            SetDeviceState(kDeviceStateIdle);
+            ESP_LOGE(TAG, "Failed to start activation task");
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -359,6 +362,13 @@ void Application::HandleNetworkDisconnectedEvent() {
 }
 
 void Application::HandleActivationDoneEvent() {
+    activation_task_handle_ = nullptr;
+    if (reconnect_after_switch_) {
+        reconnect_after_switch_ = false;
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
     ESP_LOGI(TAG, "Activation done");
 
     SystemInfo::PrintHeapStats();
@@ -395,14 +405,12 @@ void Application::HandleActivationDoneEvent() {
 }
 
 void Application::ActivationTask() {
-    // Create OTA object for activation process
-    ota_ = std::make_unique<Ota>();
-
-    // Check for new assets version
-    CheckAssetsVersion();
-
-    // Check for new firmware version
-    CheckNewVersion();
+    if (!reconnect_after_switch_) {
+        ota_ = std::make_unique<Ota>();
+        CheckAssetsVersion();
+        CheckNewVersion();
+        use_websocket_ = !ota_->HasMqttConfig() && ota_->HasWebsocketConfig();
+    }
 
     // Initialize the protocol
     InitializeProtocol();
@@ -574,29 +582,39 @@ void Application::InitializeProtocol() {
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
-    if (ota_->HasMqttConfig()) {
-        protocol_ = std::make_unique<MqttProtocol>();
-    } else if (ota_->HasWebsocketConfig()) {
+    if (use_websocket_) {
         protocol_ = std::make_unique<WebsocketProtocol>();
     } else {
-        ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
         protocol_ = std::make_unique<MqttProtocol>();
     }
 
-    protocol_->OnConnected([this]() { DismissAlert(); });
-
-    protocol_->OnNetworkError([this](const std::string& message) {
-        last_error_message_ = message;
-        xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+    const auto generation = protocol_generation_.load();
+    protocol_->OnConnected([this, generation]() {
+        Schedule([this, generation]() {
+            if (generation == protocol_generation_) {
+                DismissAlert();
+            }
+        });
     });
 
-    protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+    protocol_->OnNetworkError([this, generation](const std::string& message) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (generation == protocol_generation_) {
+            last_error_message_ = message;
+            xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+        }
+    });
+
+    protocol_->OnIncomingAudio([this, generation](std::unique_ptr<AudioStreamPacket> packet) {
+        if (generation == protocol_generation_ && GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
 
-    protocol_->OnAudioChannelOpened([this, codec, &board]() {
+    protocol_->OnAudioChannelOpened([this, generation, codec, &board]() {
+        if (generation != protocol_generation_) {
+            return;
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -606,16 +624,33 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->OnAudioChannelClosed([this, &board]() {
+    protocol_->OnAudioChannelClosed([this, generation, &board]() {
+        if (generation != protocol_generation_) {
+            return;
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        Schedule([this, generation]() {
+            if (generation != protocol_generation_) {
+                return;
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
         });
     });
 
-    protocol_->OnIncomingJson([this, display](const cJSON* root) {
+    protocol_->OnIncomingJson([this, display, generation](const cJSON* root) {
+        if (generation != protocol_generation_) {
+            return;
+        }
+        // 已排队到主任务的消息，可能在其所属传输退役后才执行。
+        auto schedule = [this, generation](auto callback) {
+            Schedule([this, generation, callback = std::move(callback)]() mutable {
+                if (generation == protocol_generation_) {
+                    callback();
+                }
+            });
+        };
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (!cJSON_IsString(type)) {
@@ -651,7 +686,7 @@ void Application::InitializeProtocol() {
                 }
             }
 
-            Schedule([this, url = std::string(audio_url->valuestring),
+            schedule([this, url = std::string(audio_url->valuestring),
                       subtitles = std::move(subtitles)]() mutable {
                 StartNotification(std::move(url), std::move(subtitles));
             });
@@ -661,12 +696,12 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                schedule([this]() {
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -684,7 +719,7 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
@@ -700,7 +735,7 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                schedule([display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
@@ -709,7 +744,7 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -724,7 +759,7 @@ void Application::InitializeProtocol() {
                 ESP_LOGI(TAG, "System command: %s", command->valuestring);
                 if (strcmp(command->valuestring, "reboot") == 0) {
                     // Do a reboot if user requests a OTA update
-                    Schedule([this]() { Reboot(); });
+                    schedule([this]() { Reboot(); });
                 } else {
                     ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
                 }
@@ -747,7 +782,7 @@ void Application::InitializeProtocol() {
             if (cJSON_IsObject(payload)) {
                 CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
                 if (payload_json) {
-                    Schedule([this, display, payload_str = std::string(payload_json.get())]() {
+                    schedule([this, display, payload_str = std::string(payload_json.get())]() {
                         display->SetChatMessage("system", payload_str.c_str());
                     });
                 }
@@ -1464,6 +1499,73 @@ void Application::SetAecMode(AecMode mode) {
 }
 
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
+
+bool Application::SwitchNetwork(std::function<void()> start_network) {
+    const auto state = GetDeviceState();
+    if (activation_task_handle_ || state == kDeviceStateActivating ||
+        state == kDeviceStateUpgrading || state == kDeviceStateUnknown ||
+        state == kDeviceStateFatalError) {
+        return false;
+    }
+
+    struct SwitchTask {
+        std::unique_ptr<Protocol> previous;
+        std::function<void()> start;
+    };
+    // 先启动任务再改状态，这样分配失败时旧连接仍可使用。
+    auto* job = new (std::nothrow) SwitchTask{nullptr, std::move(start_network)};
+    if (!job) {
+        return false;
+    }
+    TaskHandle_t worker = nullptr;
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* job = static_cast<SwitchTask*>(arg);
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                if (job->previous) {
+                    job->previous->CloseAudioChannel(false);
+                    job->previous.reset();
+                }
+                job->start();
+                delete job;
+                vTaskDelete(nullptr);
+            },
+            "net_switch", 8192, job, 2, &worker) != pdPASS) {
+        delete job;
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++protocol_generation_;
+        last_error_message_.clear();
+    }
+    if (protocol_) {
+        protocol_->CancelPendingTasks();
+    }
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    } else if (state == kDeviceStateAudioTesting) {
+        audio_service_.EnableAudioTesting(false);
+        SetDeviceState(kDeviceStateWifiConfiguring);
+    } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening ||
+               state == kDeviceStateConnecting) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+    SetDeviceState(kDeviceStateStarting);
+    pending_listening_start_ = false;
+    play_popup_on_listening_ = false;
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(false);
+    audio_service_.ResetDecoder();
+    xEventGroupClearBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED |
+                                           MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_ERROR |
+                                           MAIN_EVENT_PROTOCOL_PENDING);
+    reconnect_after_switch_ = startup_completed_;
+    job->previous = std::move(protocol_);
+    xTaskNotifyGive(worker);
+    return true;
+}
 
 void Application::ResetProtocol() {
     Schedule([this]() {

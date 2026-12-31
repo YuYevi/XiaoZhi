@@ -29,6 +29,7 @@ public:
     ~MqttProtocol();
 
     bool Start() override;
+    void CancelPendingTasks() override { *alive_ = false; }
     bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) override;
     bool OpenAudioChannel() override;
     void CloseAudioChannel(bool send_goodbye = true) override;
@@ -36,7 +37,7 @@ public:
     void ProcessPending() override;
 
 private:
-    // Alive flag for safe scheduled callbacks - set to false in destructor
+    // 在传输离开应用主任务前，先作废已排队的回调。
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
     EventGroupHandle_t event_group_handle_;

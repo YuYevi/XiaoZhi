@@ -50,8 +50,8 @@ bool DeviceStateMachine::IsValidTransition(DeviceState from, DeviceState to) con
                    to == kDeviceStateActivating;
 
         case kDeviceStateWifiConfiguring:
-            // Can go to activating (after wifi connected) or audio testing
-            return to == kDeviceStateActivating ||
+            // 切网可以在没有 Wi-Fi 连接的情况下离开配网状态。
+            return to == kDeviceStateStarting || to == kDeviceStateActivating ||
                    to == kDeviceStateAudioTesting;
 
         case kDeviceStateAudioTesting:
@@ -70,14 +70,11 @@ bool DeviceStateMachine::IsValidTransition(DeviceState from, DeviceState to) con
                    to == kDeviceStateActivating;
 
         case kDeviceStateIdle:
-            // Can go to connecting, listening (manual mode), speaking, activating, upgrading, or wifi configuring
-            return to == kDeviceStateConnecting ||
-                   to == kDeviceStateListening ||
-                   to == kDeviceStateSpeaking ||
-                   to == kDeviceStateNotifying ||
-                   to == kDeviceStateActivating ||
-                   to == kDeviceStateUpgrading ||
-                   to == kDeviceStateWifiConfiguring;
+            // 等待替代网络就绪期间也处于 Starting 状态。
+            return to == kDeviceStateStarting || to == kDeviceStateConnecting ||
+                   to == kDeviceStateListening || to == kDeviceStateSpeaking ||
+                   to == kDeviceStateNotifying || to == kDeviceStateActivating ||
+                   to == kDeviceStateUpgrading || to == kDeviceStateWifiConfiguring;
 
         case kDeviceStateConnecting:
             // Can go to idle (failed) or listening (success)
