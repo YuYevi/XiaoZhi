@@ -64,6 +64,9 @@ list(APPEND SOURCES
     "boards/common/sy6970.cc"
     "boards/common/system_reset.cc"
 )
+if(CONFIG_BOARD_TYPE_BAJI_TOUCH_LCD_2_1_WIFI OR CONFIG_BOARD_TYPE_BAJI_TOUCH_LCD_2_1_ML307)
+    list(APPEND SOURCES "boards/baji/common/power_manager.cc")
+endif()
 if(CONFIG_XIAOZHI_NETWORK_ETHERNET)
     list(APPEND SOURCES "boards/common/ethernet_board.cc")
 endif()

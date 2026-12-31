@@ -8,6 +8,7 @@
 #include "assets/lang_config.h"
 #include "button.h"
 #include "config.h"
+#include "../common/power_manager.h"
 
 #include <esp_log.h>
 #include "i2c_device.h"
@@ -24,6 +25,10 @@
 #include <cstdlib>
 
 #define TAG "baji_touch_lcd_2_1_ml307"
+
+extern "C" void board_boot_power_on_gate(void) {
+    BajiPower::BootPowerOnGate(PWR_BUTTON_GPIO, PWR_Control_PIN);
+}
 
 // Baji 2.1-inch QSPI panel, 360 x 360, RGB565.
 static const st77916_lcd_init_cmd_t vendor_specific_init_new[] = {
@@ -129,6 +134,25 @@ private:
     button_driver_t vol_down_btn_driver_ = {};
     uint32_t key_levels_ = KEY_1_EXIO | KEY_2_EXIO;
     static CustomBoard* instance_;
+    bool pending_network_switch_ = false;
+    esp_timer_handle_t network_switch_timer_ = nullptr;
+
+    static void NetworkSwitchConfirmTimeout(void* arg) {
+        static_cast<CustomBoard*>(arg)->pending_network_switch_ = false;
+    }
+
+    void Shutdown() {
+        BajiPower::Shutdown(PWR_BUTTON_GPIO, PWR_Control_PIN, [this]() {
+            display_->ShowNotification("正在关机...", 2000);
+            vTaskDelay(pdMS_TO_TICKS(500));
+
+            // 断电前先停止排队播放，并关闭编解码器与功放。
+            GetAudioCodec()->EnableOutput(false);
+            Application::GetInstance().GetAudioService().Stop();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            GetBacklight()->SetBrightness(0);
+        });
+    }
 
     void InitializeI2c() {
         // Initialize I2C peripheral
@@ -252,6 +276,7 @@ private:
         ESP_ERROR_CHECK(gpio_set_direction(BOOT_BUTTON_GPIO, GPIO_MODE_INPUT));
         ESP_ERROR_CHECK(gpio_reset_pin(PWR_BUTTON_GPIO));
         ESP_ERROR_CHECK(gpio_set_direction(PWR_BUTTON_GPIO, GPIO_MODE_INPUT));
+        ESP_ERROR_CHECK(gpio_set_pull_mode(PWR_BUTTON_GPIO, GPIO_PULLUP_ONLY));
     }
 
     uint8_t GetKeyLevel(uint32_t pin) {
@@ -266,13 +291,63 @@ private:
         return (key_levels_ & pin) == 0;
     }
 
+    void ShowVolumeOnDisplay(int volume) {
+        display_->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+    }
+
     void ChangeVolume(int delta) {
         Application::GetInstance().Schedule([this, delta]() {
             auto* codec = GetAudioCodec();
             int volume = std::clamp(codec->output_volume() + delta, 0, 100);
             codec->SetOutputVolume(volume);
-            display_->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+            ShowVolumeOnDisplay(volume);
         });
+    }
+
+    void Mute() {
+        Application::GetInstance().Schedule([this]() {
+            GetAudioCodec()->SetOutputVolume(0);
+            display_->ShowNotification(Lang::Strings::MUTED);
+        });
+    }
+
+    void RequestNetworkSwitch() {
+        pending_network_switch_ = true;
+        if (network_switch_timer_ == nullptr) {
+            const esp_timer_create_args_t timer_args = {
+                .callback = NetworkSwitchConfirmTimeout,
+                .arg = this,
+                .dispatch_method = ESP_TIMER_TASK,
+                .name = "network_switch_confirm",
+                .skip_unhandled_events = true,
+            };
+            ESP_ERROR_CHECK(esp_timer_create(&timer_args, &network_switch_timer_));
+        }
+        esp_timer_stop(network_switch_timer_);
+        ESP_ERROR_CHECK(esp_timer_start_once(network_switch_timer_, 5 * 1000000ULL));
+        display_->ShowNotification(
+            GetNetworkType() == NetworkType::WIFI ? "切换4G？短按音量+确认" : "切换WiFi？短按音量+确认",
+            2000);
+    }
+
+    void ConfirmNetworkSwitch() {
+        if (!pending_network_switch_) {
+            return;
+        }
+        pending_network_switch_ = false;
+        if (network_switch_timer_ != nullptr) {
+            esp_timer_stop(network_switch_timer_);
+        }
+        display_->ShowNotification(GetNetworkType() == NetworkType::WIFI
+                                       ? Lang::Strings::SWITCH_TO_4G_NETWORK
+                                       : Lang::Strings::SWITCH_TO_WIFI_NETWORK,
+                                   2000);
+        xTaskCreate(
+            [](void* arg) {
+                static_cast<CustomBoard*>(arg)->SwitchNetworkType();
+                vTaskDelete(nullptr);
+            },
+            "net_switch", 4096, this, 2, nullptr);
     }
 
     void InitializeModem() {
@@ -336,7 +411,7 @@ private:
 
         // Power Button
         button_config_t pwr_btn_config = {
-            .long_press_time = 5000,
+            .long_press_time = 2600,
             .short_press_time = 0,
         };
         pwr_btn_driver_ = (button_driver_t*)calloc(1, sizeof(button_driver_t));
@@ -348,21 +423,25 @@ private:
         };
         ESP_ERROR_CHECK(iot_button_create(&pwr_btn_config, pwr_btn_driver_, &pwr_btn));
         iot_button_register_cb(
-            pwr_btn, BUTTON_LONG_PRESS_START, nullptr,
-            [](void* button_handle, void* usr_data) {
-                auto self = static_cast<CustomBoard*>(usr_data);
-                if (self->GetBacklight()->brightness() > 0) {
-                    self->GetBacklight()->SetBrightness(0);
-                    gpio_set_level(PWR_Control_PIN, false);
-                } else {
-                    self->GetBacklight()->RestoreBrightness();
-                    gpio_set_level(PWR_Control_PIN, true);
-                }
+            pwr_btn, BUTTON_LONG_PRESS_START, nullptr, [](void*, void* usr_data) {
+                xTaskCreate(
+                    [](void* arg) {
+                        static_cast<CustomBoard*>(arg)->Shutdown();
+                        vTaskDelete(nullptr);
+                    },
+                    "power_shutdown", 4096, usr_data, 5, nullptr);
             },
             this);
 
         // Volume Buttons
-        button_config_t vol_btn_config = {};
+        button_config_t vol_up_btn_config = {
+            .long_press_time = 3000,
+            .short_press_time = 0,
+        };
+        button_config_t vol_down_btn_config = {
+            .long_press_time = 2000,
+            .short_press_time = 0,
+        };
         // 音量键驱动是板卡成员，删除按键时无需释放。
         vol_up_btn_driver_.del = [](button_driver_t*) -> esp_err_t { return ESP_OK; };
         vol_down_btn_driver_.del = vol_up_btn_driver_.del;
@@ -372,15 +451,30 @@ private:
         vol_down_btn_driver_.get_key_level = [](button_driver_t*) -> uint8_t {
             return instance_->GetKeyLevel(KEY_2_EXIO);
         };
-        ESP_ERROR_CHECK(iot_button_create(&vol_btn_config, &vol_up_btn_driver_, &vol_up_btn));
-        ESP_ERROR_CHECK(iot_button_create(&vol_btn_config, &vol_down_btn_driver_, &vol_down_btn));
+        ESP_ERROR_CHECK(iot_button_create(&vol_up_btn_config, &vol_up_btn_driver_, &vol_up_btn));
+        ESP_ERROR_CHECK(iot_button_create(&vol_down_btn_config, &vol_down_btn_driver_, &vol_down_btn));
         iot_button_register_cb(
             vol_up_btn, BUTTON_SINGLE_CLICK, nullptr,
-            [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->ChangeVolume(10); },
+            [](void*, void* usr_data) {
+                auto self = static_cast<CustomBoard*>(usr_data);
+                if (self->pending_network_switch_) {
+                    self->ConfirmNetworkSwitch();
+                } else {
+                    self->ChangeVolume(10);
+                }
+            },
+            this);
+        iot_button_register_cb(
+            vol_up_btn, BUTTON_LONG_PRESS_START, nullptr,
+            [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->RequestNetworkSwitch(); },
             this);
         iot_button_register_cb(
             vol_down_btn, BUTTON_SINGLE_CLICK, nullptr,
             [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->ChangeVolume(-10); },
+            this);
+        iot_button_register_cb(
+            vol_down_btn, BUTTON_LONG_PRESS_START, nullptr,
+            [](void*, void* usr_data) { static_cast<CustomBoard*>(usr_data)->Mute(); },
             this);
     }
 
@@ -388,9 +482,7 @@ public:
     CustomBoard()
         : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
         // 初始化外设前先拉高电源保持引脚。
-        ESP_ERROR_CHECK(gpio_reset_pin(PWR_Control_PIN));
-        ESP_ERROR_CHECK(gpio_set_level(PWR_Control_PIN, 1));
-        ESP_ERROR_CHECK(gpio_set_direction(PWR_Control_PIN, GPIO_MODE_OUTPUT));
+        BajiPower::SetPowerHold(PWR_Control_PIN, true);
         InitializeI2c();
         InitializeTca9554();
         InitializeModem();

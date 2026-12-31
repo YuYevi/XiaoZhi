@@ -11,8 +11,12 @@
 
 #define TAG "main"
 
+extern "C" __attribute__((weak)) void board_boot_power_on_gate(void) {}
+
 extern "C" void app_main(void)
 {
+    board_boot_power_on_gate();
+
     // Initialize NVS flash for WiFi configuration
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {

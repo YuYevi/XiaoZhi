@@ -52,6 +52,16 @@ void DualNetworkBoard::SwitchNetworkType() {
         display->ShowNotification(Lang::Strings::SWITCH_TO_WIFI_NETWORK);
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
+
+    // 重启前先熄屏并关闭编解码器输出，否则板卡重新初始化期间，LCD 可能显示传输到一半的残帧。
+    if (auto* codec = GetAudioCodec()) {
+        codec->EnableOutput(false);
+    }
+    if (auto* backlight = GetBacklight()) {
+        backlight->SetBrightness(0);
+    }
+    // 背光由定时器渐变调节，等其降到 0 后再复位。
+    vTaskDelay(pdMS_TO_TICKS(500));
     auto& app = Application::GetInstance();
     app.Reboot();
 }
