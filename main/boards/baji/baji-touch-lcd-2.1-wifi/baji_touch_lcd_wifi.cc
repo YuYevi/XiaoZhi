@@ -350,11 +350,15 @@ private:
         pwr_btn_driver_->enable_power_save = false;
         pwr_btn_driver_->del = boot_btn_driver_->del;
         pwr_btn_driver_->get_key_level = [](button_driver_t* button_driver) -> uint8_t {
+            BajiPower::PowerKeyLongPressAllowed(PWR_BUTTON_GPIO);
             return !gpio_get_level(PWR_BUTTON_GPIO);
         };
         ESP_ERROR_CHECK(iot_button_create(&pwr_btn_config, pwr_btn_driver_, &pwr_btn));
         iot_button_register_cb(
             pwr_btn, BUTTON_LONG_PRESS_START, nullptr, [](void*, void* usr_data) {
+                if (!BajiPower::PowerKeyLongPressAllowed(PWR_BUTTON_GPIO)) {
+                    return;
+                }
                 xTaskCreate(
                     [](void* arg) {
                         static_cast<CustomBoard*>(arg)->Shutdown();

@@ -9,6 +9,7 @@
 namespace {
 
 RTC_DATA_ATTR bool power_off_requested = false;
+bool suppress_runtime_shutdown_until_release = false;
 constexpr int kPowerKeyHoldMsToBoot = 3000;
 
 void ConfigurePowerKeyInput(gpio_num_t power_key_gpio) {
@@ -32,6 +33,17 @@ void PowerOffAndSleep(gpio_num_t power_key_gpio, gpio_num_t power_control_gpio) 
 }  // namespace
 
 namespace BajiPower {
+
+bool PowerKeyLongPressAllowed(gpio_num_t power_key_gpio) {
+    if (!suppress_runtime_shutdown_until_release) {
+        return true;
+    }
+    if (gpio_get_level(power_key_gpio)) {
+        suppress_runtime_shutdown_until_release = false;
+        return true;
+    }
+    return false;
+}
 
 void SetPowerHold(gpio_num_t power_control_gpio, bool enabled) {
     gpio_config_t config = {};
@@ -68,9 +80,10 @@ void BootPowerOnGate(gpio_num_t power_key_gpio, gpio_num_t power_control_gpio) {
         if (held_ms >= kPowerKeyHoldMsToBoot) {
             SetPowerHold(power_control_gpio, true);
             power_off_requested = false;
-            while (!gpio_get_level(power_key_gpio)) {
-                vTaskDelay(pdMS_TO_TICKS(20));
-            }
+            suppress_runtime_shutdown_until_release = true;
+            // Start the application as soon as the hold threshold is reached.
+            // Do not wait for key release: the reference BAJI implementation
+            // allows the user to keep holding the key through boot.
             return;
         }
 
